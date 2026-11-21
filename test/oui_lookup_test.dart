@@ -91,5 +91,44 @@ void main() {
       expect(OuiLookup.inferCategory('Unrecognized Vendor', 'Random Item'), DeviceCategory.other);
       expect(OuiLookup.inferCategory(null, null), DeviceCategory.other);
     });
+
+    test('resolves newly added OUIs and enhanced lookup helpers', () {
+      expect(OuiLookup.lookupVendor('DC:A6:32:11:22:33'), 'Raspberry Pi Trading Ltd');
+      expect(OuiLookup.lookupVendor('00:1B:63:11:22:33'), 'Apple, Inc.');
+      expect(OuiLookup.lookupVendor('3C:22:FB:11:22:33'), 'Apple, Inc.');
+      expect(OuiLookup.lookupVendor('00:1A:2B:11:22:33'), 'Ayecom Technology Co., Ltd.');
+
+      expect(OuiLookup.ouiDatabase, isNotEmpty);
+      expect(OuiLookup.ouiDatabase['DCA632'], 'Raspberry Pi Trading Ltd');
+
+      expect(OuiLookup.formatOuiPrefix('dc-a6-32-11-22-33'), 'DC:A6:32');
+      expect(OuiLookup.formatOuiPrefix('1234'), isNull);
+
+      expect(OuiLookup.isLocallyAdministered('02:00:00:00:00:01'), isTrue);
+      expect(OuiLookup.isLocallyAdministered('00:1A:2B:3C:4D:5E'), isFalse);
+      expect(OuiLookup.isLocallyAdministered('FF:FF:FF:FF:FF:FF'), isFalse);
+      expect(OuiLookup.isLocallyAdministered('A'), isFalse);
+
+      expect(OuiLookup.lookupVendorOrNull(''), isNull);
+      expect(OuiLookup.lookupVendorOrNull('00:99:99:11:22:33'), isNull);
+      expect(
+        OuiLookup.lookupVendorOrNull('DC:A6:32:11:22:33'),
+        'Raspberry Pi Trading Ltd',
+      );
+      expect(
+        OuiLookup.lookupVendorOrNull('02:00:00:00:00:01'),
+        'Randomized / Private MAC',
+      );
+
+      expect(OuiLookup.lookupVendorWithOui('1234'), 'Unknown Hardware');
+      expect(
+        OuiLookup.lookupVendorWithOui('00:99:99:11:22:33'),
+        'Unknown OUI (00:99:99)',
+      );
+      expect(
+        OuiLookup.lookupVendorWithOui('DC:A6:32:11:22:33'),
+        'Raspberry Pi Trading Ltd',
+      );
+    });
   });
 }

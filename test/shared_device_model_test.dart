@@ -132,5 +132,44 @@ void main() {
       expect(device.copyWith(name: '   ').hasCustomName, isFalse);
       expect(device.copyWith(name: '').hasCustomName, isFalse);
     });
+
+    test('supports IGMP querier metadata serialization and copyWith clearing', () {
+      final seen = DateTime.parse('2026-11-21T15:00:00.000Z');
+      final querier = device.copyWith(
+        isIgmpQuerier: true,
+        lastQuerierSeen: seen,
+        igmpQuerierVersion: 'IGMPv3',
+      );
+
+      expect(querier.isIgmpQuerier, isTrue);
+      expect(querier.lastQuerierSeen, seen);
+      expect(querier.igmpQuerierVersion, 'IGMPv3');
+      expect(querier.toString(), contains('isIgmpQuerier: true'));
+
+      final map = querier.toMap();
+      expect(map['is_igmp_querier'], 1);
+      expect(map['last_querier_seen'], seen.toIso8601String());
+      expect(map['igmp_querier_version'], 'IGMPv3');
+
+      final restored = SharedDevice.fromMap(map);
+      expect(restored.isIgmpQuerier, isTrue);
+      expect(restored.lastQuerierSeen, seen);
+      expect(restored.igmpQuerierVersion, 'IGMPv3');
+
+      final boolFromMap = SharedDevice.fromMap({
+        'mac_address': '00:11:22:33:44:55',
+        'is_igmp_querier': true,
+      });
+      expect(boolFromMap.isIgmpQuerier, isTrue);
+
+      final cleared = querier.copyWith(
+        isIgmpQuerier: false,
+        clearLastQuerierSeen: true,
+        clearIgmpQuerierVersion: true,
+      );
+      expect(cleared.isIgmpQuerier, isFalse);
+      expect(cleared.lastQuerierSeen, isNull);
+      expect(cleared.igmpQuerierVersion, isNull);
+    });
   });
 }

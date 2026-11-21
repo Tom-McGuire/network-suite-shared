@@ -1,4 +1,4 @@
-/// Shared models and cross-process SQLite database for the Network Suite.
+/// Shared models, OS network utilities, and cross-process SQLite database for the Network Suite.
 library;
 
 export 'src/models/shared_device.dart';
@@ -7,3 +7,7 @@ export 'src/models/custom_device_category.dart';
 export 'src/models/unified_device_category.dart';
 export 'src/database/shared_device_database.dart';
 export 'src/oui/oui_lookup.dart';
+export 'src/arp/arp_cache_entry.dart';
+export 'src/arp/arp_cache_parser.dart';
+export 'src/pcap/pcap_binary_reader.dart';
+export 'src/capture/capture_binary_locator.dart';

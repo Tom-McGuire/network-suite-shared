@@ -26,6 +26,10 @@ In the Network Suite ecosystem, multiple standalone desktop applications run sim
 - **Device Categorization & Custom Categories**: 12 predefined built-in categories (`DeviceCategory`) plus user-created custom categories (`CustomDeviceCategory`) with custom Material icons and color accents.
 - **Unified Category Resolution**: Unified model (`UnifiedDeviceCategory`) merging built-in and user categories for UI dropdowns, filter chips, and selector dialogues.
 - **Full Metadata Editing**: Full device detail editing (`updateDeviceDetails`) allowing simultaneous updates to friendly name, device category, vendor override, and freeform notes.
+- **Shared IGMP Querier Metadata**: Built-in `is_igmp_querier`, `last_querier_seen`, and `igmp_querier_version` columns (with automatic migration) so IGMP tools can flag active querier switches for ARP/Topology viewers.
+- **Kernel ARP Cache Parser**: Cross-platform `ArpCacheParser` supporting Windows `arp -a`, macOS/BSD `arp -an`, Linux `ip neigh`, and `/proc/net/arp`, plus single-IP MAC resolution.
+- **Zero-Copy PCAP / PCAPNG Reader**: `PcapBinaryReader` and incremental `StreamingPcapParser` supporting classic `.pcap` (microsecond/nanosecond, BE/LE) and `.pcapng` (SHB, IDB, EPB, SPB).
+- **Capture Binary Locator & Permission Diagnostics**: Cross-platform discovery for `tshark`, `dumpcap`, and `tcpdump` along with `setcap`/group, Npcap, and ChmodBPF permission checks.
 - **Reactivity**: Broadcast change notifications (`onDatabaseChanged`) to refresh application UIs when records are modified.
 
 ---
@@ -58,19 +62,23 @@ This guarantees readers do not block writers and writers do not block readers ac
 
 ```sql
 CREATE TABLE IF NOT EXISTS shared_devices (
-  mac_address TEXT PRIMARY KEY NOT NULL,
-  name        TEXT NOT NULL,
-  vendor      TEXT,
-  device_type TEXT,
-  notes       TEXT,
-  source_app  TEXT NOT NULL,
-  created_at  TEXT NOT NULL,
-  updated_at  TEXT NOT NULL
+  mac_address          TEXT PRIMARY KEY NOT NULL,
+  name                 TEXT NOT NULL,
+  vendor               TEXT,
+  device_type          TEXT,
+  notes                TEXT,
+  source_app           TEXT NOT NULL,
+  created_at           TEXT NOT NULL,
+  updated_at           TEXT NOT NULL,
+  is_igmp_querier      INTEGER NOT NULL DEFAULT 0,
+  last_querier_seen    TEXT,
+  igmp_querier_version TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_shared_name ON shared_devices(name);
 CREATE INDEX IF NOT EXISTS idx_shared_vendor ON shared_devices(vendor);
 CREATE INDEX IF NOT EXISTS idx_shared_type ON shared_devices(device_type);
+CREATE INDEX IF NOT EXISTS idx_shared_igmp_querier ON shared_devices(is_igmp_querier);
 
 CREATE TABLE IF NOT EXISTS custom_device_categories (
   id         TEXT PRIMARY KEY NOT NULL,          -- Slug/key, e.g. "firewall", "smart_tv"
@@ -83,6 +91,8 @@ CREATE TABLE IF NOT EXISTS custom_device_categories (
 
 CREATE INDEX IF NOT EXISTS idx_custom_category_label ON custom_device_categories(label);
 ```
+
+*(Existing `shared_devices.db` files created by earlier versions are automatically migrated via `PRAGMA table_info(shared_devices)` and `ALTER TABLE ADD COLUMN` on initialization.)*
 
 ---
 
@@ -328,12 +338,108 @@ final devices = SharedDeviceDatabase.instance.getAllDevices(
   sortBy: 'updated_at',     // 'name', 'mac', 'vendor', 'type', 'created_at', 'updated_at'
   ascending: false,
   hideDefaultNamed: true,   // Excludes auto-generated "Device XX:XX:..." placeholders
+  onlyIgmpQueriers: false,  // Set true to return only active IGMP querier devices
 );
 ```
 
 ---
 
-### 8. Unit & Integration Testing
+### 8. Tracking Shared IGMP Querier Metadata
+
+IGMP monitoring apps (`IGMP-Tester`, `Socket-Scout`) can flag active querier switches so other suite tools (`ARP-Scout`, `Net-Route-Scout`) display querier badges alongside device names:
+
+```dart
+// Flag a switch MAC as the active IGMP querier (preserves existing name/notes)
+SharedDeviceDatabase.instance.markIgmpQuerier(
+  '00:1B:54:11:22:33',
+  igmpVersion: 'IGMPv3',
+  sourceApp: 'igmp-tester',
+  exclusive: true, // Optional: clears is_igmp_querier on other devices atomically
+);
+
+// Query recently active queriers
+final activeQueriers = SharedDeviceDatabase.instance.getIgmpQueriers(
+  activeWithin: const Duration(minutes: 5),
+);
+
+// Clear querier status when expired or reset
+SharedDeviceDatabase.instance.clearIgmpQuerier('00:1B:54:11:22:33');
+```
+
+---
+
+### 9. Kernel ARP Cache Parsing & OS Lookup
+
+Use `ArpCacheParser` to read or parse OS ARP/neighbor caches (`arp -a` on Windows, `ip neigh` / `/proc/net/arp` / `arp -an` on Linux/macOS):
+
+```dart
+final parser = ArpCacheParser();
+
+// Read all usable entries from the local OS ARP table
+final entries = await parser.readSystemArpCache();
+for (final entry in entries) {
+  print('${entry.ipAddress} -> ${entry.macAddress} (${entry.vendor}) [${entry.arpType}]');
+}
+
+// Parse raw CLI output directly
+final parsedMap = ArpCacheParser.parseToMap(rawArpOutput);
+
+// Resolve a single IPv4 host (optionally priming ARP cache with ping)
+final mac = await parser.resolveMacForIp('192.168.1.1');
+```
+
+---
+
+### 10. Zero-Copy PCAP & PCAPNG Reader
+
+Use `PcapBinaryReader` for classic `.pcap` (microsecond/nanosecond, BE/LE) and `.pcapng` files, or `StreamingPcapParser` for live chunked process stdout streams:
+
+```dart
+// Batch parse a file from disk (zero-copy frame slices)
+final packets = await PcapBinaryReader.parseFileAsync(File('capture.pcapng'));
+for (final pkt in packets) {
+  print('#${pkt.packetNo} link=${pkt.linkType} len=${pkt.capturedLength} ts=${pkt.timestampUtc}');
+}
+
+// Stream chunks incrementally (supports both classic PCAP and PCAPNG)
+final streamParser = StreamingPcapParser();
+stdoutStream.listen((chunk) {
+  final newPackets = streamParser.appendChunk(chunk);
+  for (final pkt in newPackets) {
+    // Dissect packet immediately
+  }
+});
+```
+
+---
+
+### 11. External Capture Binary Locator & Permission Checks
+
+Use `CaptureBinaryLocator` to discover `tshark`, `dumpcap`, and `tcpdump` across OS paths (guarding against CWD hijacking on Windows) and verify non-root capture privileges (`setcap`, `wireshark` group, Npcap, ChmodBPF):
+
+```dart
+final locator = CaptureBinaryLocator();
+
+// Locate preferred capture tool for the host OS
+final preferred = await locator.findPreferredCaptureBinary(fetchVersion: true);
+if (preferred != null) {
+  print('Found ${preferred.tool.displayName} at ${preferred.path} (${preferred.version})');
+
+  // Verify OS packet-capture permissions
+  final perm = await locator.checkCapturePermissions(
+    preferred.tool,
+    binaryPath: preferred.path,
+  );
+  if (!perm.canCapture && perm.remediationCommand != null) {
+    print('Permission issue: ${perm.summary}');
+    print('Fix with: ${perm.remediationCommand}');
+  }
+}
+```
+
+---
+
+### 12. Unit & Integration Testing
 
 In tests, avoid reading/writing to the host filesystem by initializing `SharedDeviceDatabase` with an in-memory SQLite database (`:memory:`):
 
@@ -386,8 +492,11 @@ void main() {
 | `getAllDevices(...)` | Lists registered devices with query, type, and sort options. |
 | `upsertDevice(SharedDevice device)` | Inserts or updates a device record. |
 | `updateDeviceName(String mac, String newName)` | Updates only the friendly name and timestamp. |
-| `updateDeviceDetails(String mac, {name, deviceType, vendor, notes})` | Updates any combination of metadata fields and triggers change notification. |
+| `updateDeviceDetails(String mac, {name, deviceType, vendor, notes, isIgmpQuerier, lastQuerierSeen, igmpQuerierVersion})` | Updates any combination of metadata fields and triggers change notification. |
 | `deleteDevice(String mac)` | Deletes a device record by MAC address. |
+| `markIgmpQuerier(String mac, {seenAt, igmpVersion, name, vendor, sourceApp, exclusive})` | Flags a device as an active IGMP Querier, creating a switch entry if unknown. |
+| `clearIgmpQuerier(String mac, {clearLastSeen})` | Clears the active IGMP Querier flag on a device. |
+| `getIgmpQueriers({activeWithin})` | Returns devices flagged as IGMP Queriers, optionally filtered by recency. |
 | `getCustomCategories()` | Lists user-created custom categories ordered alphabetically by label. |
 | `getCustomCategoryById(String id)` | Retrieves a specific custom category by slug ID. |
 | `upsertCustomCategory(CustomDeviceCategory category)` | Inserts or updates a user-defined category and notifies listeners. |
@@ -431,6 +540,9 @@ void main() {
 | `sourceApp` | `String` | Application identifier that created or updated the entry. |
 | `createdAt` | `DateTime` | Creation timestamp. |
 | `updatedAt` | `DateTime` | Last update timestamp. |
+| `isIgmpQuerier` | `bool` | Whether this device is flagged as an active IGMP Querier. |
+| `lastQuerierSeen` | `DateTime?` | Timestamp of the most recent IGMP Query observed from this device. |
+| `igmpQuerierVersion` | `String?` | Observed IGMP protocol version (e.g. `"IGMPv2"`, `"IGMPv3"`). |
 | `normalizeMac(String)` | `static String` | Cleans any MAC representation into canonical format. |
 | `isValidMac(String)` | `static bool` | Validates 6-byte non-zero MAC address format. |
 
@@ -439,7 +551,46 @@ void main() {
 | Method | Description |
 | :--- | :--- |
 | `lookupVendor(String mac)` | Returns manufacturer name, multicast label, or virtual router type. |
+| `lookupVendorOrNull(String mac)` | Returns known vendor/protocol string or `null` when unrecognized. |
+| `lookupVendorWithOui(String mac)` | Like `lookupVendor`, formatting unrecognized OUIs as `Unknown OUI (XX:YY:ZZ)`. |
+| `formatOuiPrefix(String mac)` | Returns uppercase `XX:YY:ZZ` OUI prefix or `null` if `< 6` hex chars. |
+| `isLocallyAdministered(String mac)` | Checks whether the IEEE 802 LAA bit is set. |
+| `ouiDatabase` | Read-only view of the built-in IEEE OUI dictionary. |
 | `inferCategory(String? vendor, [String? nameHint])` | Suggests a probable `DeviceCategory` based on vendor and name keywords. |
+
+### `ArpCacheParser` & `ArpCacheEntry`
+
+| Method / Member | Description |
+| :--- | :--- |
+| `ArpCacheParser.parse(rawOutput, {includeBroadcastAndMulticast})` | Parses Windows `arp -a`, macOS `arp -an`, Linux `ip neigh`, and `/proc/net/arp`. |
+| `ArpCacheParser.parseProcNetArp(content)` | Parses Linux `/proc/net/arp` table entries. |
+| `ArpCacheParser.parseToMap(rawOutput)` | Parses OS ARP output keyed by IPv4 address. |
+| `ArpCacheParser.isValidIpv4(ip)` | Strict dotted-quad IPv4 validator (`0..255`). |
+| `ArpCacheParser.normalizeVariableHexMac(raw)` | Normalizes single-digit hex octets emitted by BSD/macOS `arp`. |
+| `ArpCacheParser.extractFirstMacFromText(text)` | Extracts and normalizes the first usable MAC from CLI output. |
+| `readSystemArpCache()` / `readSystemArpMap()` | Reads the host OS ARP / neighbor cache asynchronously. |
+| `resolveMacForIp(ip, {primeWithPing})` | Resolves a single IPv4 host's MAC address (optionally pinging first). |
+
+### `PcapBinaryReader` & `StreamingPcapParser`
+
+| Method / Member | Description |
+| :--- | :--- |
+| `PcapBinaryReader.detectFormat(headerBytes)` | Identifies `classicMicrosecond`, `classicNanosecond`, `pcapNg`, or `unknown`. |
+| `PcapBinaryReader.parseBytes(bytes)` / `tryParseBytes(bytes)` | Zero-copy batch parser for `.pcap` and `.pcapng` buffers. |
+| `PcapBinaryReader.parseFile(file)` / `parseFileAsync(file)` | Reads and parses `.pcap` / `.pcapng` files from disk. |
+| `PcapBinaryReader.parseStream(byteStream)` | Incremental `Stream<RawCapturedPacket>` transformer. |
+| `StreamingPcapParser.appendChunk(chunk)` | Feeds arbitrary chunks of `.pcap` or `.pcapng` bytes and emits complete packets. |
+
+### `CaptureBinaryLocator`
+
+| Method / Member | Description |
+| :--- | :--- |
+| `findBinaryPath(CaptureTool, {customPath})` | Resolves `tshark`, `dumpcap`, or `tcpdump` across OS standard paths and `where.exe`/`which`. |
+| `getVersion(CaptureTool, binaryPath)` | Queries tool version string safely. |
+| `locateBinary(...)` / `discoverAll(...)` | Discovers installed capture tools with optional version banners. |
+| `findPreferredCaptureBinary(...)` | Picks highest-priority capture binary for the current OS. |
+| `checkCapturePermissions(CaptureTool)` | Evaluates Linux `getcap`/group rules, Windows Npcap service, or macOS ChmodBPF. |
+| `isPermissionError(stderr)` / `hasLinuxCaptureCapability(out)` | Helpers for classifying stderr capture failures and Linux `getcap` flags. |
 
 ### `DeviceCategory`
 

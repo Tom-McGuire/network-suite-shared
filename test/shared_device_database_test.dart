@@ -536,4 +536,215 @@ void main() {
       tempDir.deleteSync(recursive: true);
     });
   });
+
+  group('IGMP Querier Metadata & Legacy Migration', () {
+    test('migrates legacy shared_devices schema without losing existing rows', () {
+      final legacySqlite = sqlite3.openInMemory();
+      legacySqlite.execute('''
+        CREATE TABLE shared_devices (
+          mac_address TEXT PRIMARY KEY NOT NULL,
+          name TEXT NOT NULL,
+          vendor TEXT,
+          device_type TEXT,
+          notes TEXT,
+          source_app TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      ''');
+
+      final nowIso = DateTime.now().toIso8601String();
+      legacySqlite.execute('''
+        INSERT INTO shared_devices (
+          mac_address, name, vendor, device_type, notes, source_app, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ''', [
+        '00:11:22:33:44:55',
+        'Legacy Core Router',
+        'Cisco Systems, Inc.',
+        'router',
+        'Legacy note',
+        'arp-scout',
+        nowIso,
+        nowIso,
+      ]);
+
+      final db = SharedDeviceDatabase(customDb: legacySqlite);
+
+      // Verify columns added via PRAGMA table_info
+      final columns = legacySqlite
+          .select('PRAGMA table_info(shared_devices)')
+          .map((row) => row['name'] as String)
+          .toSet();
+      expect(
+        columns,
+        containsAll([
+          'is_igmp_querier',
+          'last_querier_seen',
+          'igmp_querier_version',
+        ]),
+      );
+
+      final legacyDevice = db.getDeviceByMac('00:11:22:33:44:55');
+      expect(legacyDevice, isNotNull);
+      expect(legacyDevice!.name, 'Legacy Core Router');
+      expect(legacyDevice.notes, 'Legacy note');
+      expect(legacyDevice.isIgmpQuerier, isFalse);
+      expect(legacyDevice.lastQuerierSeen, isNull);
+      expect(legacyDevice.igmpQuerierVersion, isNull);
+
+      db.close();
+    });
+
+    test('markIgmpQuerier creates new switch entry, preserves existing device metadata, handles exclusive mode, and ignores invalid MACs', () async {
+      final db = SharedDeviceDatabase();
+      await db.init(dbPath: ':memory:');
+
+      var notifications = 0;
+      final sub = db.onDatabaseChanged.listen((_) => notifications++);
+
+      final now = DateTime.now();
+
+      // 1. Invalid MAC no-ops safely
+      db.markIgmpQuerier('invalid_mac');
+      expect(db.getDeviceCount(), 0);
+
+      // 2. Mark unknown MAC -> creates switch entry with OUI vendor
+      final t1 = now.subtract(const Duration(minutes: 2));
+      db.markIgmpQuerier(
+        '00:00:0C:11:22:33',
+        seenAt: t1,
+        igmpVersion: 'IGMPv2',
+        sourceApp: 'igmp-tester',
+      );
+
+      final q1 = db.getDeviceByMac('00:00:0C:11:22:33')!;
+      expect(q1.isIgmpQuerier, isTrue);
+      expect(q1.deviceType, DeviceCategory.switchDevice.key);
+      expect(q1.vendor, 'Cisco Systems, Inc.');
+      expect(q1.name, 'IGMP Querier (00:00:0C:11:22:33)');
+      expect(q1.lastQuerierSeen, t1);
+      expect(q1.igmpQuerierVersion, 'IGMPv2');
+
+      // 3. Pre-register existing device with custom name/notes, then mark querier
+      db.upsertDevice(SharedDevice(
+        macAddress: 'AA:BB:CC:DD:EE:FF',
+        name: 'Core Distribution Switch',
+        deviceType: 'switch',
+        notes: 'MDF Rack 1',
+        sourceApp: 'arp-scout',
+        createdAt: now,
+        updatedAt: now,
+      ));
+
+      final t2 = now.subtract(const Duration(seconds: 10));
+      db.markIgmpQuerier(
+        'aa-bb-cc-dd-ee-ff',
+        seenAt: t2,
+        igmpVersion: 'IGMPv3',
+        sourceApp: 'socket-scout',
+        exclusive: true,
+      );
+
+      final q2 = db.getDeviceByMac('AA:BB:CC:DD:EE:FF')!;
+      expect(q2.name, 'Core Distribution Switch'); // Preserved
+      expect(q2.notes, 'MDF Rack 1'); // Preserved
+      expect(q2.isIgmpQuerier, isTrue);
+      expect(q2.lastQuerierSeen, t2);
+      expect(q2.igmpQuerierVersion, 'IGMPv3');
+
+      // Exclusive cleared q1
+      expect(db.getDeviceByMac('00:00:0C:11:22:33')!.isIgmpQuerier, isFalse);
+
+      // 4. Normal upsertDevice with default isIgmpQuerier=false does NOT wipe existing querier flag
+      db.upsertDevice(SharedDevice(
+        macAddress: 'AA:BB:CC:DD:EE:FF',
+        name: 'Core Distribution Switch Updated',
+        sourceApp: 'arp-scout',
+        createdAt: now,
+        updatedAt: now,
+      ));
+      final q2AfterUpsert = db.getDeviceByMac('AA:BB:CC:DD:EE:FF')!;
+      expect(q2AfterUpsert.name, 'Core Distribution Switch Updated');
+      expect(q2AfterUpsert.isIgmpQuerier, isTrue);
+      expect(q2AfterUpsert.lastQuerierSeen, t2);
+      expect(q2AfterUpsert.igmpQuerierVersion, 'IGMPv3');
+
+      await Future<void>.delayed(Duration.zero);
+      await sub.cancel();
+      expect(notifications, greaterThanOrEqualTo(4));
+
+      db.close();
+    });
+
+    test('getIgmpQueriers, getAllDevices(onlyIgmpQueriers), updateDeviceDetails, and clearIgmpQuerier work as expected', () async {
+      final db = SharedDeviceDatabase();
+      await db.init(dbPath: ':memory:');
+
+      final now = DateTime.now();
+      final recent = now.subtract(const Duration(seconds: 30));
+      final stale = now.subtract(const Duration(minutes: 20));
+
+      db.markIgmpQuerier(
+        '00:11:22:33:44:01',
+        seenAt: stale,
+        igmpVersion: 'IGMPv2',
+        name: 'Stale Querier',
+      );
+      db.markIgmpQuerier(
+        '00:11:22:33:44:02',
+        seenAt: recent,
+        igmpVersion: 'IGMPv3',
+        name: 'Active Querier',
+      );
+      db.upsertDevice(SharedDevice(
+        macAddress: '00:11:22:33:44:03',
+        name: 'Regular Host',
+        sourceApp: 'arp-scout',
+        createdAt: now,
+        updatedAt: now,
+      ));
+
+      final allQueriers = db.getIgmpQueriers();
+      expect(allQueriers.length, 2);
+      expect(allQueriers[0].macAddress, '00:11:22:33:44:02'); // Most recent first
+      expect(allQueriers[1].macAddress, '00:11:22:33:44:01');
+
+      final recentQueriers = db.getIgmpQueriers(
+        activeWithin: const Duration(minutes: 5),
+      );
+      expect(recentQueriers.length, 1);
+      expect(recentQueriers.first.macAddress, '00:11:22:33:44:02');
+
+      final filteredDevices = db.getAllDevices(onlyIgmpQueriers: true);
+      expect(filteredDevices.length, 2);
+
+      // updateDeviceDetails on regular host flags it as querier
+      db.updateDeviceDetails(
+        '00:11:22:33:44:03',
+        isIgmpQuerier: true,
+        lastQuerierSeen: now,
+        igmpQuerierVersion: 'IGMPv3',
+      );
+      expect(db.getIgmpQueriers().length, 3);
+
+      // clearIgmpQuerier keeping lastQuerierSeen
+      db.clearIgmpQuerier('00:11:22:33:44:02', clearLastSeen: false);
+      final clearedKeep = db.getDeviceByMac('00:11:22:33:44:02')!;
+      expect(clearedKeep.isIgmpQuerier, isFalse);
+      expect(clearedKeep.lastQuerierSeen, recent);
+      expect(clearedKeep.igmpQuerierVersion, 'IGMPv3');
+
+      // clearIgmpQuerier clearing lastQuerierSeen and version
+      db.clearIgmpQuerier('00:11:22:33:44:01', clearLastSeen: true);
+      final clearedAll = db.getDeviceByMac('00:11:22:33:44:01')!;
+      expect(clearedAll.isIgmpQuerier, isFalse);
+      expect(clearedAll.lastQuerierSeen, isNull);
+      expect(clearedAll.igmpQuerierVersion, isNull);
+
+      expect(db.getIgmpQueriers().length, 1);
+
+      db.close();
+    });
+  });
 }

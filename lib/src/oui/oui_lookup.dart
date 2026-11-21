@@ -3,15 +3,39 @@ import '../models/device_category.dart';
 /// Offline lookup service mapping IEEE MAC OUI prefixes to hardware manufacturers
 /// and providing device type inference.
 class OuiLookup {
-  /// Looks up the hardware vendor for a given MAC address string.
-  static String lookupVendor(String rawMac) {
-    final clean = rawMac
-        .trim()
-        .toUpperCase()
-        .replaceAll(RegExp(r'[^0-9A-F]'), '');
+  /// Read-only view of the built-in IEEE OUI manufacturer map.
+  static Map<String, String> get ouiDatabase => Map.unmodifiable(_ouiDatabase);
 
+  static String _stripNonHex(String rawMac) {
+    return rawMac.trim().toUpperCase().replaceAll(RegExp(r'[^0-9A-F]'), '');
+  }
+
+  /// Extracts the 3-byte OUI prefix formatted as `XX:YY:ZZ`, or `null` if
+  /// [rawMac] contains fewer than 6 hexadecimal characters.
+  static String? formatOuiPrefix(String rawMac) {
+    final clean = _stripNonHex(rawMac);
+    if (clean.length < 6) return null;
+    return '${clean.substring(0, 2)}:${clean.substring(2, 4)}:${clean.substring(4, 6)}';
+  }
+
+  /// Returns `true` if the Locally Administered Address (LAA) bit (bit 1 of the
+  /// first octet, second hex digit in `{2, 6, A, E}`) is set, excluding the
+  /// all-ones Layer-2 broadcast address.
+  static bool isLocallyAdministered(String rawMac) {
+    final clean = _stripNonHex(rawMac);
+    if (clean.length < 2 || clean == 'FFFFFFFFFFFF') {
+      return false;
+    }
+    final firstByte = int.tryParse(clean.substring(0, 2), radix: 16) ?? 0;
+    return (firstByte & 0x02) != 0;
+  }
+
+  /// Resolves known vendor or special/protocol address label, returning `null`
+  /// when the MAC is shorter than 6 hex digits or its OUI is unrecognized.
+  static String? lookupVendorOrNull(String rawMac) {
+    final clean = _stripNonHex(rawMac);
     if (clean.length < 6) {
-      return 'Unknown Hardware';
+      return null;
     }
 
     if (clean == 'FFFFFFFFFFFF') {
@@ -38,13 +62,35 @@ class OuiLookup {
       return exact;
     }
 
-    // Check Locally Administered Address (LAA) bit (2nd hex digit in {2, 6, A, E})
-    final firstByte = int.tryParse(clean.substring(0, 2), radix: 16) ?? 0;
-    if ((firstByte & 0x02) != 0) {
+    if (isLocallyAdministered(clean)) {
       return 'Randomized / Private MAC';
     }
 
-    return 'Unknown Vendor';
+    return null;
+  }
+
+  /// Looks up the hardware vendor for a given MAC address string.
+  static String lookupVendor(String rawMac) {
+    final clean = _stripNonHex(rawMac);
+    if (clean.length < 6) {
+      return 'Unknown Hardware';
+    }
+    return lookupVendorOrNull(clean) ?? 'Unknown Vendor';
+  }
+
+  /// Looks up the hardware vendor for [rawMac], including the formatted
+  /// `Unknown OUI (XX:YY:ZZ)` prefix when the vendor is unrecognized.
+  static String lookupVendorWithOui(String rawMac) {
+    final clean = _stripNonHex(rawMac);
+    if (clean.length < 6) {
+      return 'Unknown Hardware';
+    }
+    final known = lookupVendorOrNull(clean);
+    if (known != null) {
+      return known;
+    }
+    final formattedOui = formatOuiPrefix(clean)!;
+    return 'Unknown OUI ($formattedOui)';
   }
 
   /// Suggests a probable [DeviceCategory] based on vendor name and hardware characteristics.
@@ -257,10 +303,12 @@ class OuiLookup {
     '248A07': 'Mellanox Technologies (NVIDIA)',
 
     // Apple
+    '001B63': 'Apple, Inc.',
     '001CB3': 'Apple, Inc.',
     '186590': 'Apple, Inc.',
     '28CFE9': 'Apple, Inc.',
     '3C0630': 'Apple, Inc.',
+    '3C22FB': 'Apple, Inc.',
     '600308': 'Apple, Inc.',
     '88665A': 'Apple, Inc.',
     'A483E7': 'Apple, Inc.',
@@ -268,8 +316,10 @@ class OuiLookup {
     'F01898': 'Apple, Inc.',
 
     // Embedded, SBCs, IoT
+    '001A2B': 'Ayecom Technology Co., Ltd.',
     'B827EB': 'Raspberry Pi Foundation',
     'DC2632': 'Raspberry Pi Trading Ltd',
+    'DCA632': 'Raspberry Pi Trading Ltd',
     'D83ADD': 'Raspberry Pi Trading Ltd',
     'E45F01': 'Raspberry Pi Trading Ltd',
     '2CF7F1': 'Seeed Technology Inc.',

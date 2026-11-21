@@ -33,6 +33,15 @@ class SharedDevice {
   /// Timestamp when this device or its name was last modified.
   final DateTime updatedAt;
 
+  /// Whether this device has been flagged as an active IGMP Querier on the network.
+  final bool isIgmpQuerier;
+
+  /// Timestamp when an IGMP Query frame from this device was most recently observed.
+  final DateTime? lastQuerierSeen;
+
+  /// Detected IGMP version string (e.g. "IGMPv2", "IGMPv3").
+  final String? igmpQuerierVersion;
+
   const SharedDevice({
     required this.macAddress,
     required this.name,
@@ -42,6 +51,9 @@ class SharedDevice {
     required this.sourceApp,
     required this.createdAt,
     required this.updatedAt,
+    this.isIgmpQuerier = false,
+    this.lastQuerierSeen,
+    this.igmpQuerierVersion,
   });
 
   /// Normalizes any common MAC address string format
@@ -119,6 +131,11 @@ class SharedDevice {
     String? sourceApp,
     DateTime? createdAt,
     DateTime? updatedAt,
+    bool? isIgmpQuerier,
+    DateTime? lastQuerierSeen,
+    String? igmpQuerierVersion,
+    bool clearLastQuerierSeen = false,
+    bool clearIgmpQuerierVersion = false,
   }) {
     return SharedDevice(
       macAddress: macAddress != null ? normalizeMac(macAddress) : this.macAddress,
@@ -129,6 +146,12 @@ class SharedDevice {
       sourceApp: sourceApp ?? this.sourceApp,
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
+      isIgmpQuerier: isIgmpQuerier ?? this.isIgmpQuerier,
+      lastQuerierSeen:
+          clearLastQuerierSeen ? null : (lastQuerierSeen ?? this.lastQuerierSeen),
+      igmpQuerierVersion: clearIgmpQuerierVersion
+          ? null
+          : (igmpQuerierVersion ?? this.igmpQuerierVersion),
     );
   }
 
@@ -142,10 +165,19 @@ class SharedDevice {
       'source_app': sourceApp,
       'created_at': createdAt.toIso8601String(),
       'updated_at': updatedAt.toIso8601String(),
+      'is_igmp_querier': isIgmpQuerier ? 1 : 0,
+      'last_querier_seen': lastQuerierSeen?.toIso8601String(),
+      'igmp_querier_version': igmpQuerierVersion,
     };
   }
 
   factory SharedDevice.fromMap(Map<String, dynamic> map) {
+    final rawQuerier = map['is_igmp_querier'];
+    final parsedQuerier = rawQuerier is bool
+        ? rawQuerier
+        : (rawQuerier is num ? rawQuerier != 0 : false);
+    final rawLastQuerier = map['last_querier_seen'] as String?;
+
     return SharedDevice(
       macAddress: normalizeMac(map['mac_address'] as String? ?? ''),
       name: (map['name'] as String?)?.trim() ?? 'Unknown Device',
@@ -159,12 +191,18 @@ class SharedDevice {
       updatedAt: map['updated_at'] != null
           ? DateTime.tryParse(map['updated_at'] as String) ?? DateTime.now()
           : DateTime.now(),
+      isIgmpQuerier: parsedQuerier,
+      lastQuerierSeen:
+          rawLastQuerier != null ? DateTime.tryParse(rawLastQuerier) : null,
+      igmpQuerierVersion: map['igmp_querier_version'] as String?,
     );
   }
 
   @override
-  String toString() =>
-      'SharedDevice(mac: $macAddress, name: $name, vendor: $vendor, type: $deviceType)';
+  String toString() {
+    final querierSuffix = isIgmpQuerier ? ', isIgmpQuerier: true' : '';
+    return 'SharedDevice(mac: $macAddress, name: $name, vendor: $vendor, type: $deviceType$querierSuffix)';
+  }
 
   @override
   bool operator ==(Object other) =>

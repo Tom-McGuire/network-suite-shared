@@ -4,8 +4,10 @@ import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
 
 import '../models/custom_device_category.dart';
+import '../models/device_category.dart';
 import '../models/shared_device.dart';
 import '../models/unified_device_category.dart';
+import '../oui/oui_lookup.dart';
 
 /// Manages the cross-process SQLite database storing global device identity mappings.
 ///
@@ -106,7 +108,10 @@ class SharedDeviceDatabase {
         notes TEXT,
         source_app TEXT NOT NULL,
         created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        is_igmp_querier INTEGER NOT NULL DEFAULT 0,
+        last_querier_seen TEXT,
+        igmp_querier_version TEXT
       );
 
       CREATE INDEX IF NOT EXISTS idx_shared_name ON shared_devices(name);
@@ -124,6 +129,34 @@ class SharedDeviceDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_custom_category_label ON custom_device_categories(label);
     ''');
+
+    _migrateSharedDevicesTable(db);
+    db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_shared_igmp_querier ON shared_devices(is_igmp_querier);',
+    );
+  }
+
+  void _migrateSharedDevicesTable(Database db) {
+    final columns = db
+        .select('PRAGMA table_info(shared_devices)')
+        .map((row) => row['name'] as String)
+        .toSet();
+
+    if (!columns.contains('is_igmp_querier')) {
+      db.execute(
+        'ALTER TABLE shared_devices ADD COLUMN is_igmp_querier INTEGER NOT NULL DEFAULT 0;',
+      );
+    }
+    if (!columns.contains('last_querier_seen')) {
+      db.execute(
+        'ALTER TABLE shared_devices ADD COLUMN last_querier_seen TEXT;',
+      );
+    }
+    if (!columns.contains('igmp_querier_version')) {
+      db.execute(
+        'ALTER TABLE shared_devices ADD COLUMN igmp_querier_version TEXT;',
+      );
+    }
   }
 
   /// Retrieves a device by its MAC address.
@@ -150,6 +183,7 @@ class SharedDeviceDatabase {
     String sortBy = 'updated_at',
     bool ascending = false,
     bool hideDefaultNamed = false,
+    bool onlyIgmpQueriers = false,
   }) {
     final db = _db;
     if (db == null) return [];
@@ -168,6 +202,10 @@ class SharedDeviceDatabase {
     if (deviceType != null && deviceType.trim().isNotEmpty && deviceType != 'all') {
       conditions.add('device_type = ?');
       params.add(deviceType.trim().toLowerCase());
+    }
+
+    if (onlyIgmpQueriers) {
+      conditions.add('is_igmp_querier = 1');
     }
 
     final whereClause = conditions.isNotEmpty ? 'WHERE ${conditions.join(' AND ')}' : '';
@@ -206,15 +244,22 @@ class SharedDeviceDatabase {
 
     db.execute('''
       INSERT INTO shared_devices (
-        mac_address, name, vendor, device_type, notes, source_app, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        mac_address, name, vendor, device_type, notes, source_app, created_at, updated_at,
+        is_igmp_querier, last_querier_seen, igmp_querier_version
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(mac_address) DO UPDATE SET
         name = excluded.name,
         vendor = COALESCE(excluded.vendor, shared_devices.vendor),
         device_type = COALESCE(excluded.device_type, shared_devices.device_type),
         notes = COALESCE(excluded.notes, shared_devices.notes),
         source_app = excluded.source_app,
-        updated_at = excluded.updated_at
+        updated_at = excluded.updated_at,
+        is_igmp_querier = CASE
+          WHEN excluded.is_igmp_querier = 1 THEN 1
+          ELSE shared_devices.is_igmp_querier
+        END,
+        last_querier_seen = COALESCE(excluded.last_querier_seen, shared_devices.last_querier_seen),
+        igmp_querier_version = COALESCE(excluded.igmp_querier_version, shared_devices.igmp_querier_version)
     ''', [
       normalizedMac,
       device.name.trim(),
@@ -224,6 +269,9 @@ class SharedDeviceDatabase {
       device.sourceApp.trim(),
       device.createdAt.toIso8601String(),
       now,
+      device.isIgmpQuerier ? 1 : 0,
+      device.lastQuerierSeen?.toIso8601String(),
+      device.igmpQuerierVersion?.trim(),
     ]);
 
     notifyChanged();
@@ -258,7 +306,7 @@ class SharedDeviceDatabase {
     notifyChanged();
   }
 
-  /// Updates device metadata (name, category/device_type, vendor, notes)
+  /// Updates device metadata (name, category/device_type, vendor, notes, IGMP querier)
   /// for a device identified by its MAC address.
   ///
   /// Any parameter left `null` will keep its existing value unchanged.
@@ -268,6 +316,9 @@ class SharedDeviceDatabase {
     String? deviceType,
     String? vendor,
     String? notes,
+    bool? isIgmpQuerier,
+    DateTime? lastQuerierSeen,
+    String? igmpQuerierVersion,
   }) {
     final db = _db;
     if (db == null) return;
@@ -294,6 +345,18 @@ class SharedDeviceDatabase {
       updates.add('notes = ?');
       params.add(notes.trim());
     }
+    if (isIgmpQuerier != null) {
+      updates.add('is_igmp_querier = ?');
+      params.add(isIgmpQuerier ? 1 : 0);
+    }
+    if (lastQuerierSeen != null) {
+      updates.add('last_querier_seen = ?');
+      params.add(lastQuerierSeen.toIso8601String());
+    }
+    if (igmpQuerierVersion != null) {
+      updates.add('igmp_querier_version = ?');
+      params.add(igmpQuerierVersion.trim());
+    }
 
     params.add(normalizedMac);
 
@@ -304,6 +367,142 @@ class SharedDeviceDatabase {
     ''', params);
 
     notifyChanged();
+  }
+
+  /// Flags [mac] as an active IGMP Querier in `shared_devices`, preserving any
+  /// existing custom name/notes or creating a switch entry if unknown.
+  ///
+  /// When [exclusive] is `true`, clears `is_igmp_querier` on all other rows
+  /// inside the same atomic transaction.
+  void markIgmpQuerier(
+    String mac, {
+    DateTime? seenAt,
+    String? igmpVersion,
+    String? name,
+    String? vendor,
+    String sourceApp = 'igmp-tester',
+    bool exclusive = false,
+  }) {
+    final db = _db;
+    if (db == null) return;
+
+    final normalizedMac = SharedDevice.normalizeMac(mac);
+    if (!SharedDevice.isValidMac(normalizedMac)) return;
+
+    final seen = seenAt ?? DateTime.now();
+    final seenIso = seen.toIso8601String();
+    final nowIso = DateTime.now().toIso8601String();
+    final cleanVersion = igmpVersion?.trim();
+
+    db.execute('BEGIN TRANSACTION;');
+    try {
+      if (exclusive) {
+        db.execute(
+          'UPDATE shared_devices SET is_igmp_querier = 0, updated_at = ? WHERE mac_address != ? AND is_igmp_querier = 1',
+          [nowIso, normalizedMac],
+        );
+      }
+
+      final existing = getDeviceByMac(normalizedMac);
+      if (existing != null) {
+        db.execute('''
+          UPDATE shared_devices
+          SET is_igmp_querier = 1,
+              last_querier_seen = ?,
+              igmp_querier_version = COALESCE(?, igmp_querier_version),
+              updated_at = ?
+          WHERE mac_address = ?
+        ''', [seenIso, cleanVersion, nowIso, normalizedMac]);
+      } else {
+        final resolvedVendor =
+            vendor?.trim() ?? OuiLookup.lookupVendorOrNull(normalizedMac);
+        final resolvedName = (name != null && name.trim().isNotEmpty)
+            ? name.trim()
+            : 'IGMP Querier ($normalizedMac)';
+
+        db.execute('''
+          INSERT INTO shared_devices (
+            mac_address, name, vendor, device_type, notes, source_app,
+            created_at, updated_at, is_igmp_querier, last_querier_seen, igmp_querier_version
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+        ''', [
+          normalizedMac,
+          resolvedName,
+          resolvedVendor,
+          DeviceCategory.switchDevice.key,
+          null,
+          sourceApp.trim(),
+          nowIso,
+          nowIso,
+          seenIso,
+          cleanVersion,
+        ]);
+      }
+
+      db.execute('COMMIT;');
+    } catch (e) {
+      db.execute('ROLLBACK;');
+      rethrow;
+    }
+
+    notifyChanged();
+  }
+
+  /// Clears the `is_igmp_querier` flag for [mac].
+  void clearIgmpQuerier(String mac, {bool clearLastSeen = false}) {
+    final db = _db;
+    if (db == null) return;
+
+    final normalizedMac = SharedDevice.normalizeMac(mac);
+    final nowIso = DateTime.now().toIso8601String();
+
+    if (clearLastSeen) {
+      db.execute('''
+        UPDATE shared_devices
+        SET is_igmp_querier = 0,
+            last_querier_seen = NULL,
+            igmp_querier_version = NULL,
+            updated_at = ?
+        WHERE mac_address = ?
+      ''', [nowIso, normalizedMac]);
+    } else {
+      db.execute('''
+        UPDATE shared_devices
+        SET is_igmp_querier = 0,
+            updated_at = ?
+        WHERE mac_address = ?
+      ''', [nowIso, normalizedMac]);
+    }
+
+    notifyChanged();
+  }
+
+  /// Retrieves devices flagged as IGMP Queriers, ordered by most recently seen.
+  ///
+  /// When [activeWithin] is supplied, filters to queriers whose
+  /// `lastQuerierSeen` timestamp falls within that window from `DateTime.now()`.
+  List<SharedDevice> getIgmpQueriers({Duration? activeWithin}) {
+    final db = _db;
+    if (db == null) return [];
+
+    final rows = db.select('''
+      SELECT * FROM shared_devices
+      WHERE is_igmp_querier = 1
+      ORDER BY last_querier_seen DESC, updated_at DESC
+    ''');
+
+    final queriers = rows.map(_rowToDevice);
+    if (activeWithin != null) {
+      final now = DateTime.now();
+      return queriers
+          .where(
+            (d) =>
+                d.lastQuerierSeen != null &&
+                now.difference(d.lastQuerierSeen!) <= activeWithin,
+          )
+          .toList();
+    }
+    return queriers.toList();
   }
 
   /// Retrieves all user-defined custom categories ordered alphabetically by label.
@@ -425,6 +624,12 @@ class SharedDeviceDatabase {
   }
 
   SharedDevice _rowToDevice(Row row) {
+    final rawQuerier = row['is_igmp_querier'];
+    final parsedQuerier = rawQuerier is bool
+        ? rawQuerier
+        : (rawQuerier is num ? rawQuerier != 0 : false);
+    final rawLastQuerier = row['last_querier_seen'] as String?;
+
     return SharedDevice(
       macAddress: row['mac_address'] as String,
       name: row['name'] as String,
@@ -434,6 +639,10 @@ class SharedDeviceDatabase {
       sourceApp: row['source_app'] as String,
       createdAt: DateTime.tryParse(row['created_at'] as String) ?? DateTime.now(),
       updatedAt: DateTime.tryParse(row['updated_at'] as String) ?? DateTime.now(),
+      isIgmpQuerier: parsedQuerier,
+      lastQuerierSeen:
+          rawLastQuerier != null ? DateTime.tryParse(rawLastQuerier) : null,
+      igmpQuerierVersion: row['igmp_querier_version'] as String?,
     );
   }
 
