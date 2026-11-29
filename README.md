@@ -439,7 +439,42 @@ if (preferred != null) {
 
 ---
 
-### 12. Unit & Integration Testing
+### 12. Shared WAL-Mode Syslog Database (`shared_logs.db`)
+
+Use `SharedLogDatabase` alongside `SharedDeviceDatabase` so writer apps (e.g. `Syslog-Server`) can persist incoming device syslog messages once while companion apps (e.g. `Show-Scout`) concurrently tail and query them without UDP port 514 conflicts:
+
+```dart
+await SharedLogDatabase.instance.init();
+
+// Writer app: insert a batch atomically
+await SharedLogDatabase.instance.insertBatch([
+  SharedSyslogEvent(
+    receivedAtMs: DateTime.now().toUtc().millisecondsSinceEpoch,
+    sourceIp: '192.168.1.10',
+    hostname: 'core-sw01',
+    severity: 4,
+    parsedPort: '24',
+    message: 'Port 24 link down',
+    ingestedBy: 'syslog-server',
+  ),
+]);
+
+// Companion reader app: tail live changes via PRAGMA data_version polling
+var cursor = await SharedLogDatabase.instance.getLatestEventId();
+SharedLogDatabase.instance.onLogsChanged.listen((_) async {
+  final newEvents = await SharedLogDatabase.instance.getEventsAfterId(cursor);
+  if (newEvents.isNotEmpty) {
+    cursor = newEvents.last.id!;
+  }
+});
+
+// Enforce retention bounds (default: 7 days, 250,000 rows)
+await SharedLogDatabase.instance.pruneOldEvents();
+```
+
+---
+
+### 13. Unit & Integration Testing
 
 In tests, avoid reading/writing to the host filesystem by initializing `SharedDeviceDatabase` with an in-memory SQLite database (`:memory:`):
 
@@ -591,6 +626,22 @@ void main() {
 | `findPreferredCaptureBinary(...)` | Picks highest-priority capture binary for the current OS. |
 | `checkCapturePermissions(CaptureTool)` | Evaluates Linux `getcap`/group rules, Windows Npcap service, or macOS ChmodBPF. |
 | `isPermissionError(stderr)` / `hasLinuxCaptureCapability(out)` | Helpers for classifying stderr capture failures and Linux `getcap` flags. |
+
+### `SharedLogDatabase` & `SharedSyslogEvent`
+
+| Method / Member | Description |
+| :--- | :--- |
+| `SharedLogDatabase.instance` | Default singleton log database instance (`shared_logs.db`). |
+| `getDefaultDatabasePath()` | Resolves `shared_logs.db` inside `SharedDeviceDatabase.getDefaultDirectoryPath()`. |
+| `init({String? dbPath})` / `dispose()` | Opens WAL-mode SQLite connection (`busy_timeout = 5000`) and starts `PRAGMA data_version` polling. |
+| `onLogsChanged` | Broadcast `Stream<void>` fired on local writes and external-process commits. |
+| `insertEvent(SharedSyslogEvent)` | Inserts a single syslog event and returns its auto-assigned `id`. |
+| `insertBatch(List<SharedSyslogEvent>)` | Inserts a batch inside a single `BEGIN IMMEDIATE ... COMMIT` transaction. |
+| `getLatestEventId()` | Returns the highest `id` in `syslog_events` (or `0` if empty). |
+| `getEventsAfterId(lastId, {limit, sourceIp, maxSeverity})` | Cursor-based ascending query for live tailing. |
+| `getEventsInRange(startMs, endMs, {sourceIp, maxSeverity, limit})` | Time-window query ordered chronologically. |
+| `getRecentEvents({limit, sourceIp, maxSeverity})` | Most recent events ordered descending. |
+| `pruneOldEvents({maxAge, maxRows})` | Atomically trims expired rows (default 7 days) and excess rows (default 250,000). |
 
 ### `DeviceCategory`
 

@@ -2,10 +2,12 @@
 library;
 
 export 'src/models/shared_device.dart';
+export 'src/models/shared_syslog_event.dart';
 export 'src/models/device_category.dart';
 export 'src/models/custom_device_category.dart';
 export 'src/models/unified_device_category.dart';
 export 'src/database/shared_device_database.dart';
+export 'src/database/shared_log_database.dart';
 export 'src/oui/oui_lookup.dart';
 export 'src/arp/arp_cache_entry.dart';
 export 'src/arp/arp_cache_parser.dart';
