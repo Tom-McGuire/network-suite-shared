@@ -147,8 +147,8 @@ class CustomDeviceCategory {
       'label': label,
       'icon_name': iconName,
       'color_hex': colorHex,
-      'created_at': createdAt.toIso8601String(),
-      'updated_at': updatedAt.toIso8601String(),
+      'created_at': createdAt.toUtc().toIso8601String(),
+      'updated_at': updatedAt.toUtc().toIso8601String(),
     };
   }
 
@@ -159,11 +159,13 @@ class CustomDeviceCategory {
       iconName: (map['icon_name'] as String?)?.trim() ?? 'devices_other',
       colorHex: map['color_hex'] as String?,
       createdAt: map['created_at'] != null
-          ? DateTime.tryParse(map['created_at'] as String) ?? DateTime.now()
-          : DateTime.now(),
+          ? DateTime.tryParse(map['created_at'] as String) ??
+              DateTime.now().toUtc()
+          : DateTime.now().toUtc(),
       updatedAt: map['updated_at'] != null
-          ? DateTime.tryParse(map['updated_at'] as String) ?? DateTime.now()
-          : DateTime.now(),
+          ? DateTime.tryParse(map['updated_at'] as String) ??
+              DateTime.now().toUtc()
+          : DateTime.now().toUtc(),
     );
   }
 

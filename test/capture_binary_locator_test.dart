@@ -413,7 +413,30 @@ void main() {
       expect(capDenied.state, CapturePermissionState.denied);
       expect(
         capDenied.remediationCommand,
-        'sudo setcap cap_net_raw,cap_net_admin=eip /usr/sbin/tcpdump',
+        "sudo setcap cap_net_raw,cap_net_admin=eip '/usr/sbin/tcpdump'",
+      );
+
+      // 4b. Path containing spaces is safely shell-quoted
+      final spacedPath = CaptureBinaryLocator(
+        isLinux: true,
+        isWindows: false,
+        isMacOS: false,
+        fileExists: (p) => p == '/opt/My Tools/tcpdump' || p == '/usr/sbin/getcap',
+        resolveSymlink: (p) => p,
+        processRunner: (exe, args) async {
+          if (exe == 'id' && args.contains('-u')) return ProcessResult(0, 0, '1000\n', '');
+          if (exe == '/usr/sbin/getcap') return ProcessResult(0, 0, '', '');
+          return ProcessResult(0, 1, '', '');
+        },
+      );
+      final spacedDenied = await spacedPath.checkCapturePermissions(
+        CaptureTool.tcpdump,
+        binaryPath: '/opt/My Tools/tcpdump',
+      );
+      expect(spacedDenied.state, CapturePermissionState.denied);
+      expect(
+        spacedDenied.remediationCommand,
+        "sudo setcap cap_net_raw,cap_net_admin=eip '/opt/My Tools/tcpdump'",
       );
 
       // 5. getcap exits non-zero -> unknown + tshark remediation steps
@@ -509,6 +532,79 @@ void main() {
       final winPcapRes = await winPcapDriver.checkCapturePermissions(CaptureTool.dumpcap);
       expect(winPcapRes.canCapture, isTrue);
       expect(winPcapRes.summary, contains('WinPcap'));
+
+      // 5. Npcap AdminOnly=1 while non-elevated -> denied with remediation
+      final adminOnlyNonElevated = CaptureBinaryLocator(
+        isWindows: true,
+        isLinux: false,
+        isMacOS: false,
+        environment: const {'SystemRoot': r'C:\Windows'},
+        fileExists: (p) =>
+            p == r'C:\Program Files\Wireshark\dumpcap.exe' ||
+            p == r'C:\Windows\System32\Npcap\wpcap.dll' ||
+            p == r'C:\Windows\System32\sc.exe' ||
+            p == r'C:\Windows\System32\reg.exe' ||
+            p == r'C:\Windows\System32\whoami.exe',
+        processRunner: (exe, args) async {
+          if (exe.endsWith('sc.exe')) {
+            return ProcessResult(0, 0, 'STATE              : 4  RUNNING\r\n', '');
+          }
+          if (exe.endsWith('reg.exe')) {
+            return ProcessResult(
+              0,
+              0,
+              '\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\npcap\\Parameters\r\n'
+              '    AdminOnly    REG_DWORD    0x1\r\n',
+              '',
+            );
+          }
+          if (exe.endsWith('whoami.exe')) {
+            return ProcessResult(0, 0, 'Mandatory Label\\Medium Mandatory Level  S-1-16-8192\r\n', '');
+          }
+          return ProcessResult(0, 1, '', '');
+        },
+      );
+      final adminDeniedRes = await adminOnlyNonElevated.checkCapturePermissions(
+        CaptureTool.dumpcap,
+      );
+      expect(adminDeniedRes.state, CapturePermissionState.denied);
+      expect(adminDeniedRes.summary, contains('Administrators only'));
+      expect(adminDeniedRes.remediationSteps, isNotEmpty);
+
+      // 6. Npcap AdminOnly=1 while elevated (High Mandatory Level) -> granted
+      final adminOnlyElevated = CaptureBinaryLocator(
+        isWindows: true,
+        isLinux: false,
+        isMacOS: false,
+        environment: const {'SystemRoot': r'C:\Windows'},
+        fileExists: (p) =>
+            p == r'C:\Program Files\Wireshark\dumpcap.exe' ||
+            p == r'C:\Windows\System32\Npcap\wpcap.dll' ||
+            p == r'C:\Windows\System32\sc.exe' ||
+            p == r'C:\Windows\System32\reg.exe' ||
+            p == r'C:\Windows\System32\whoami.exe',
+        processRunner: (exe, args) async {
+          if (exe.endsWith('sc.exe')) {
+            return ProcessResult(0, 0, 'STATE              : 4  RUNNING\r\n', '');
+          }
+          if (exe.endsWith('reg.exe')) {
+            return ProcessResult(
+              0,
+              0,
+              '    AdminOnly    REG_DWORD    0x1\r\n',
+              '',
+            );
+          }
+          if (exe.endsWith('whoami.exe')) {
+            return ProcessResult(0, 0, 'Mandatory Label\\High Mandatory Level  S-1-16-12288\r\n', '');
+          }
+          return ProcessResult(0, 1, '', '');
+        },
+      );
+      final adminGrantedRes = await adminOnlyElevated.checkCapturePermissions(
+        CaptureTool.dumpcap,
+      );
+      expect(adminGrantedRes.canCapture, isTrue);
     });
 
     test('macOS permission checks validate ChmodBPF, access_bpf, and fallback OS', () async {

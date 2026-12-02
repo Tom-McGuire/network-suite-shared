@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import '../models/shared_device.dart';
+import '../process/process_timeout_runner.dart';
 import 'arp_cache_entry.dart';
 
 /// Process execution hook for testing [ArpCacheParser] without spawning OS processes.
@@ -22,11 +23,15 @@ class ArpCacheParser {
     ArpProcessRunner? processRunner,
     ArpFileReader? fileReader,
     ArpFileExistsCheck? fileExists,
+    Duration processTimeout = defaultProcessTimeout,
     bool? isWindows,
     bool? isLinux,
     bool? isMacOS,
     Map<String, String>? environment,
-  }) : _processRunner = processRunner ?? _defaultProcessRunner,
+  }) : _processRunner =
+           processRunner ??
+           ((exe, args) =>
+               runProcessWithTimeout(exe, args, timeout: processTimeout)),
        _fileReader = fileReader ?? _defaultFileReader,
        _fileExists = fileExists ?? _defaultFileExists,
        _isWindows = isWindows ?? Platform.isWindows,
@@ -41,13 +46,6 @@ class ArpCacheParser {
   final bool _isLinux;
   final bool _isMacOS;
   final Map<String, String> _environment;
-
-  static Future<ProcessResult> _defaultProcessRunner(
-    String executable,
-    List<String> arguments,
-  ) {
-    return Process.run(executable, arguments);
-  }
 
   static Future<String?> _defaultFileReader(String path) async {
     final file = File(path);
@@ -104,22 +102,47 @@ class ArpCacheParser {
     return SharedDevice.normalizeMac(trimmed);
   }
 
-  /// Returns `true` for broadcast, zero/incomplete, loopback, network/subnet
-  /// broadcast, or multicast IPv4/MAC addresses that should be excluded from
-  /// host ARP tables by default.
-  static bool isIgnoredBroadcastOrMulticast(String ip, String mac) {
+  /// Returns `true` for broadcast, zero/incomplete, loopback, or multicast
+  /// IPv4/MAC addresses that should be excluded from host ARP tables by default.
+  ///
+  /// Addresses ending in `.0` or `.255` are **not** filtered by default because
+  /// they are valid host addresses on `/23` or wider networks (such as
+  /// `169.254.3.0` on link-local `/16` or `10.0.1.255` on `10.0.0.0/16`).
+  /// Pass [prefixLength] (e.g. `24`, `23`, `16`) to additionally exclude the
+  /// network and directed broadcast addresses for that subnet.
+  static bool isIgnoredBroadcastOrMulticast(
+    String ip,
+    String mac, {
+    int? prefixLength,
+  }) {
     if (!_isUsableMacAddress(mac)) return true;
     if (!isValidIpv4(ip)) return true;
 
     final octets = ip.trim().split('.');
-    final first = int.parse(octets[0]);
-    final last = int.parse(octets[3]);
+    final o0 = int.parse(octets[0]);
+    final o1 = int.parse(octets[1]);
+    final o2 = int.parse(octets[2]);
+    final o3 = int.parse(octets[3]);
+    final ipv4Int = (o0 << 24) | (o1 << 16) | (o2 << 8) | o3;
 
-    // Ignore multicast (224.0.0.0 - 239.255.255.255), broadcast (255.x),
-    // loopback (127.x), .0 network address, and .255 broadcast address.
-    if (first >= 224 || first == 127 || last == 255 || last == 0) {
+    // Ignore unspecified (0.0.0.0), loopback (127.0.0.0/8), multicast
+    // (224.0.0.0/4), reserved (240.0.0.0/4), and limited broadcast (255.255.255.255).
+    if (ipv4Int == 0 || o0 == 127 || o0 >= 224) {
       return true;
     }
+
+    // When the caller knows the interface subnet prefix length, exclude that
+    // subnet's network address (all host bits 0) and directed broadcast
+    // address (all host bits 1). /31 (RFC 3021) and /32 have no such exclusion.
+    if (prefixLength != null && prefixLength >= 1 && prefixLength <= 30) {
+      final hostBits = 32 - prefixLength;
+      final hostMask = (1 << hostBits) - 1;
+      final hostPart = ipv4Int & hostMask;
+      if (hostPart == 0 || hostPart == hostMask) {
+        return true;
+      }
+    }
+
     return false;
   }
 
@@ -157,6 +180,7 @@ class ArpCacheParser {
   static List<ArpCacheEntry> parseProcNetArp(
     String content, {
     bool includeBroadcastAndMulticast = false,
+    int? prefixLength,
   }) {
     final entries = <ArpCacheEntry>[];
     final lines = content.split(RegExp(r'\r?\n'));
@@ -166,6 +190,7 @@ class ArpCacheParser {
       final entry = _tryParseProcNetArpLine(
         trimmed,
         includeBroadcastAndMulticast: includeBroadcastAndMulticast,
+        prefixLength: prefixLength,
       );
       if (entry != null) {
         entries.add(entry);
@@ -177,6 +202,7 @@ class ArpCacheParser {
   static ArpCacheEntry? _tryParseProcNetArpLine(
     String trimmedLine, {
     required bool includeBroadcastAndMulticast,
+    int? prefixLength,
   }) {
     final cols = trimmedLine.split(RegExp(r'\s+'));
     if (cols.length < 6) return null;
@@ -196,7 +222,12 @@ class ArpCacheParser {
     if (flagsVal == 0) return null; // Incomplete ARP entry
 
     final mac = normalizeVariableHexMac(rawMac);
-    if (!_shouldInclude(ip, mac, includeBroadcastAndMulticast)) {
+    if (!_shouldInclude(
+      ip,
+      mac,
+      includeBroadcastAndMulticast,
+      prefixLength: prefixLength,
+    )) {
       return null;
     }
 
@@ -215,6 +246,7 @@ class ArpCacheParser {
   static List<ArpCacheEntry> parse(
     String rawOutput, {
     bool includeBroadcastAndMulticast = false,
+    int? prefixLength,
   }) {
     final entries = <ArpCacheEntry>[];
     var currentInterface = 'System ARP';
@@ -238,7 +270,12 @@ class ArpCacheParser {
         final ip = winMatch.group(1)!;
         final mac = normalizeVariableHexMac(winMatch.group(2)!);
         final rawType = winMatch.group(3)!.toLowerCase();
-        if (_shouldInclude(ip, mac, includeBroadcastAndMulticast)) {
+        if (_shouldInclude(
+          ip,
+          mac,
+          includeBroadcastAndMulticast,
+          prefixLength: prefixLength,
+        )) {
           entries.add(
             ArpCacheEntry(
               ipAddress: ip,
@@ -257,7 +294,12 @@ class ArpCacheParser {
         final ip = unixMatch.group(1)!;
         final mac = normalizeVariableHexMac(unixMatch.group(2)!);
         final dev = unixMatch.group(3)!;
-        if (_shouldInclude(ip, mac, includeBroadcastAndMulticast)) {
+        if (_shouldInclude(
+          ip,
+          mac,
+          includeBroadcastAndMulticast,
+          prefixLength: prefixLength,
+        )) {
           entries.add(
             ArpCacheEntry(
               ipAddress: ip,
@@ -277,6 +319,7 @@ class ArpCacheParser {
         trimmed,
         defaultInterface: currentInterface,
         includeBroadcastAndMulticast: includeBroadcastAndMulticast,
+        prefixLength: prefixLength,
       );
       if (ipNeighEntry != null) {
         entries.add(ipNeighEntry);
@@ -286,6 +329,7 @@ class ArpCacheParser {
       final procEntry = _tryParseProcNetArpLine(
         trimmed,
         includeBroadcastAndMulticast: includeBroadcastAndMulticast,
+        prefixLength: prefixLength,
       );
       if (procEntry != null) {
         entries.add(procEntry);
@@ -299,6 +343,7 @@ class ArpCacheParser {
     String trimmedLine, {
     required String defaultInterface,
     required bool includeBroadcastAndMulticast,
+    int? prefixLength,
   }) {
     final tokens = trimmedLine.split(RegExp(r'\s+'));
     if (tokens.length < 4) return null;
@@ -310,7 +355,14 @@ class ArpCacheParser {
     if (lladdrIdx < 0 || lladdrIdx + 1 >= tokens.length) return null;
 
     final mac = normalizeVariableHexMac(tokens[lladdrIdx + 1]);
-    if (!_shouldInclude(ip, mac, includeBroadcastAndMulticast)) return null;
+    if (!_shouldInclude(
+      ip,
+      mac,
+      includeBroadcastAndMulticast,
+      prefixLength: prefixLength,
+    )) {
+      return null;
+    }
 
     final devIdx = tokens.indexOf('dev');
     final dev = (devIdx >= 0 && devIdx + 1 < tokens.length)
@@ -336,10 +388,12 @@ class ArpCacheParser {
   static Map<String, ArpCacheEntry> parseToMap(
     String rawOutput, {
     bool includeBroadcastAndMulticast = false,
+    int? prefixLength,
   }) {
     final list = parse(
       rawOutput,
       includeBroadcastAndMulticast: includeBroadcastAndMulticast,
+      prefixLength: prefixLength,
     );
     return {for (final entry in list) entry.ipAddress: entry};
   }
@@ -347,12 +401,13 @@ class ArpCacheParser {
   static bool _shouldInclude(
     String ip,
     String mac,
-    bool includeBroadcastAndMulticast,
-  ) {
+    bool includeBroadcastAndMulticast, {
+    int? prefixLength,
+  }) {
     if (!isValidIpv4(ip)) return false;
     if (!SharedDevice.isValidMac(mac)) return false;
     if (includeBroadcastAndMulticast) return true;
-    return !isIgnoredBroadcastOrMulticast(ip, mac);
+    return !isIgnoredBroadcastOrMulticast(ip, mac, prefixLength: prefixLength);
   }
 
   static String _normalizeArpType(String rawType) {
@@ -384,6 +439,7 @@ class ArpCacheParser {
   /// Reads the local operating system ARP / neighbor table.
   Future<List<ArpCacheEntry>> readSystemArpCache({
     bool includeBroadcastAndMulticast = false,
+    int? prefixLength,
   }) async {
     if (_isLinux) {
       try {
@@ -396,6 +452,7 @@ class ArpCacheParser {
           final parsed = parse(
             ipNeighResult.stdout.toString(),
             includeBroadcastAndMulticast: includeBroadcastAndMulticast,
+            prefixLength: prefixLength,
           );
           if (parsed.isNotEmpty) return parsed;
         }
@@ -407,6 +464,7 @@ class ArpCacheParser {
           final parsed = parseProcNetArp(
             procContent,
             includeBroadcastAndMulticast: includeBroadcastAndMulticast,
+            prefixLength: prefixLength,
           );
           if (parsed.isNotEmpty) return parsed;
         }
@@ -423,6 +481,7 @@ class ArpCacheParser {
         return parse(
           result.stdout.toString(),
           includeBroadcastAndMulticast: includeBroadcastAndMulticast,
+          prefixLength: prefixLength,
         );
       }
     } catch (_) {}
@@ -433,9 +492,11 @@ class ArpCacheParser {
   /// Reads the local OS ARP table indexed by IPv4 address.
   Future<Map<String, ArpCacheEntry>> readSystemArpMap({
     bool includeBroadcastAndMulticast = false,
+    int? prefixLength,
   }) async {
     final entries = await readSystemArpCache(
       includeBroadcastAndMulticast: includeBroadcastAndMulticast,
+      prefixLength: prefixLength,
     );
     return {for (final entry in entries) entry.ipAddress: entry};
   }

@@ -8,28 +8,45 @@ import '../models/device_category.dart';
 import '../models/shared_device.dart';
 import '../models/unified_device_category.dart';
 import '../oui/oui_lookup.dart';
+import 'sqlite_helpers.dart';
 
 /// Manages the cross-process SQLite database storing global device identity mappings.
 ///
-/// Multi-process concurrency is achieved via SQLite Write-Ahead Logging (WAL mode)
-/// and a 5,000ms busy timeout, allowing simultaneous read/write operations
-/// across multiple Network Suite processes without database locks.
+/// Multi-process concurrency is achieved via SQLite Write-Ahead Logging (WAL mode),
+/// a 5,000ms busy timeout, and `BEGIN IMMEDIATE` write transactions, allowing
+/// simultaneous read/write operations across multiple Network Suite processes
+/// without database lock errors.
 class SharedDeviceDatabase {
   static SharedDeviceDatabase? _instance;
   static SharedDeviceDatabase get instance => _instance ??= SharedDeviceDatabase();
 
-  Database? _db;
-  String? _databasePath;
-  final StreamController<void> _changeController = StreamController<void>.broadcast();
+  /// Current SQLite `PRAGMA user_version` schema version.
+  static const int currentSchemaVersion = 2;
 
   /// Interval at which file-backed databases poll for writes made by *other*
   /// processes (see [_startExternalChangeWatcher]).
   static const Duration externalChangePollInterval = Duration(seconds: 1);
 
+  /// Default throttle window for coalescing rapid in-process change notifications.
+  static const Duration defaultNotifyThrottleDuration = Duration(
+    milliseconds: 100,
+  );
+
+  Database? _db;
+  String? _databasePath;
+  final CoalescedChangeNotifier _notifier;
+
   Timer? _externalChangeTimer;
   int? _lastDataVersion;
 
-  SharedDeviceDatabase({Database? customDb, String? customPath}) {
+  SharedDeviceDatabase({
+    Database? customDb,
+    String? customPath,
+    Duration? notifyThrottleDuration,
+  }) : _notifier = CoalescedChangeNotifier(
+         throttleWindow:
+             notifyThrottleDuration ?? defaultNotifyThrottleDuration,
+       ) {
     if (customDb != null) {
       _db = customDb;
       _initSchema();
@@ -45,7 +62,10 @@ class SharedDeviceDatabase {
   String? get databasePath => _databasePath;
 
   /// Broadcast stream notifying listeners when devices are added, updated, or removed.
-  Stream<void> get onDatabaseChanged => _changeController.stream;
+  ///
+  /// Rapid bursts are coalesced per microtask and throttled so listeners
+  /// reload efficiently rather than per row.
+  Stream<void> get onDatabaseChanged => _notifier.stream;
 
   /// Resolves the canonical shared database directory based on the host operating system.
   static String getDefaultDirectoryPath() {
@@ -78,6 +98,8 @@ class SharedDeviceDatabase {
   /// to the standard cross-platform NetworkSuite directory.
   Future<void> init({String? dbPath}) async {
     if (_db != null) return;
+
+    _notifier.reopenIfClosed();
 
     final targetPath = dbPath ?? _databasePath ?? getDefaultDatabasePath();
     _databasePath = targetPath;
@@ -124,60 +146,165 @@ class SharedDeviceDatabase {
     }
   }
 
+  int _readUserVersion(Database db) {
+    final rows = db.select('PRAGMA user_version;');
+    return rows.isEmpty ? 0 : (rows.first.columnAt(0) as int? ?? 0);
+  }
+
   void _initSchema() {
     final db = _db;
     if (db == null) return;
 
-    // Enable WAL mode for safe multi-process concurrency
+    // Set busy_timeout first so WAL negotiation and migrations wait cleanly
+    // across concurrent suite app startups.
     try {
-      db.execute('PRAGMA journal_mode = WAL;');
       db.execute('PRAGMA busy_timeout = 5000;');
+      db.execute('PRAGMA journal_mode = WAL;');
       db.execute('PRAGMA synchronous = NORMAL;');
     } catch (_) {
       // In-memory or restricted environments may safely ignore WAL pragma errors
     }
 
-    db.execute('''
-      CREATE TABLE IF NOT EXISTS shared_devices (
-        mac_address TEXT PRIMARY KEY NOT NULL,
-        name TEXT NOT NULL,
-        vendor TEXT,
-        device_type TEXT,
-        notes TEXT,
-        source_app TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        is_igmp_querier INTEGER NOT NULL DEFAULT 0,
-        last_querier_seen TEXT,
-        igmp_querier_version TEXT
+    if (_readUserVersion(db) >= currentSchemaVersion) {
+      return;
+    }
+
+    runImmediateWriteTransaction(db, () {
+      // Re-check inside BEGIN IMMEDIATE so concurrent process startups never race.
+      final version = _readUserVersion(db);
+      if (version >= currentSchemaVersion) return;
+
+      db.execute('''
+        CREATE TABLE IF NOT EXISTS shared_devices (
+          mac_address TEXT PRIMARY KEY NOT NULL,
+          name TEXT NOT NULL,
+          vendor TEXT,
+          device_type TEXT,
+          notes TEXT,
+          source_app TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          is_igmp_querier INTEGER NOT NULL DEFAULT 0,
+          last_querier_seen TEXT,
+          igmp_querier_version TEXT,
+          has_custom_name INTEGER NOT NULL DEFAULT 1
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_shared_name ON shared_devices(name);
+        CREATE INDEX IF NOT EXISTS idx_shared_vendor ON shared_devices(vendor);
+        CREATE INDEX IF NOT EXISTS idx_shared_type ON shared_devices(device_type);
+
+        CREATE TABLE IF NOT EXISTS custom_device_categories (
+          id TEXT PRIMARY KEY NOT NULL,          -- Slug/key, e.g. "firewall", "smart_tv"
+          label TEXT NOT NULL,                  -- Display name, e.g. "Firewall / UTM", "Smart TV"
+          icon_name TEXT NOT NULL DEFAULT 'devices_other', -- Material icon identifier key
+          color_hex TEXT,                       -- Optional accent color, e.g. "#FF5722"
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_custom_category_label ON custom_device_categories(label);
+
+        CREATE TABLE IF NOT EXISTS suite_settings (
+          key TEXT PRIMARY KEY NOT NULL,
+          value TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      ''');
+
+      if (version < 1) {
+        _migrateToV1(db);
+      }
+      if (version < 2) {
+        _migrateToV2(db);
+      }
+
+      db.execute('PRAGMA user_version = $currentSchemaVersion;');
+    });
+  }
+
+  void _migrateToV1(Database db) {
+    final columns = _getSharedDevicesColumns(db);
+    if (!columns.contains('is_igmp_querier')) {
+      db.execute(
+        'ALTER TABLE shared_devices ADD COLUMN is_igmp_querier INTEGER NOT NULL DEFAULT 0;',
       );
-
-      CREATE INDEX IF NOT EXISTS idx_shared_name ON shared_devices(name);
-      CREATE INDEX IF NOT EXISTS idx_shared_vendor ON shared_devices(vendor);
-      CREATE INDEX IF NOT EXISTS idx_shared_type ON shared_devices(device_type);
-
-      CREATE TABLE IF NOT EXISTS custom_device_categories (
-        id TEXT PRIMARY KEY NOT NULL,          -- Slug/key, e.g. "firewall", "smart_tv"
-        label TEXT NOT NULL,                  -- Display name, e.g. "Firewall / UTM", "Smart TV"
-        icon_name TEXT NOT NULL DEFAULT 'devices_other', -- Material icon identifier key
-        color_hex TEXT,                       -- Optional accent color, e.g. "#FF5722"
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+    }
+    if (!columns.contains('last_querier_seen')) {
+      db.execute(
+        'ALTER TABLE shared_devices ADD COLUMN last_querier_seen TEXT;',
       );
-
-      CREATE INDEX IF NOT EXISTS idx_custom_category_label ON custom_device_categories(label);
-
-      CREATE TABLE IF NOT EXISTS suite_settings (
-        key TEXT PRIMARY KEY NOT NULL,
-        value TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+    }
+    if (!columns.contains('igmp_querier_version')) {
+      db.execute(
+        'ALTER TABLE shared_devices ADD COLUMN igmp_querier_version TEXT;',
       );
-    ''');
-
-    _migrateSharedDevicesTable(db);
+    }
     db.execute(
       'CREATE INDEX IF NOT EXISTS idx_shared_igmp_querier ON shared_devices(is_igmp_querier);',
     );
+  }
+
+  void _migrateToV2(Database db) {
+    final columns = _getSharedDevicesColumns(db);
+    if (!columns.contains('has_custom_name')) {
+      db.execute(
+        'ALTER TABLE shared_devices ADD COLUMN has_custom_name INTEGER NOT NULL DEFAULT 1;',
+      );
+    }
+
+    // Normalize existing device_type casing so category filters match consistently.
+    db.execute('''
+      UPDATE shared_devices
+      SET device_type = NULLIF(LOWER(TRIM(device_type)), '')
+      WHERE device_type IS NOT NULL;
+    ''');
+
+    // Backfill has_custom_name for existing rows.
+    final rows = db.select(
+      'SELECT mac_address, name, has_custom_name FROM shared_devices;',
+    );
+    if (rows.isNotEmpty) {
+      final stmt = db.prepare(
+        'UPDATE shared_devices SET has_custom_name = ? WHERE mac_address = ?;',
+      );
+      try {
+        for (final row in rows) {
+          final mac = row['mac_address'] as String;
+          final name = row['name'] as String;
+          final expected = SharedDevice.isCustomName(name, mac) ? 1 : 0;
+          if (row['has_custom_name'] != expected) {
+            stmt.execute([expected, mac]);
+          }
+        }
+      } finally {
+        stmt.close();
+      }
+    }
+
+    db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_shared_has_custom_name ON shared_devices(has_custom_name);',
+    );
+  }
+
+  Set<String> _getSharedDevicesColumns(Database db) {
+    return db
+        .select('PRAGMA table_info(shared_devices)')
+        .map((row) => row['name'] as String)
+        .toSet();
+  }
+
+  static String? _normalizeDeviceType(String? raw) {
+    if (raw == null) return null;
+    final normalized = raw.trim().toLowerCase();
+    return normalized.isEmpty ? null : normalized;
+  }
+
+  static String _escapeLike(String input) {
+    return input
+        .replaceAll(r'\', r'\\')
+        .replaceAll('%', r'\%')
+        .replaceAll('_', r'\_');
   }
 
   /// Settings key under which the suite-wide theme mode is stored.
@@ -213,29 +340,6 @@ class SharedDeviceDatabase {
     notifyChanged();
   }
 
-  void _migrateSharedDevicesTable(Database db) {
-    final columns = db
-        .select('PRAGMA table_info(shared_devices)')
-        .map((row) => row['name'] as String)
-        .toSet();
-
-    if (!columns.contains('is_igmp_querier')) {
-      db.execute(
-        'ALTER TABLE shared_devices ADD COLUMN is_igmp_querier INTEGER NOT NULL DEFAULT 0;',
-      );
-    }
-    if (!columns.contains('last_querier_seen')) {
-      db.execute(
-        'ALTER TABLE shared_devices ADD COLUMN last_querier_seen TEXT;',
-      );
-    }
-    if (!columns.contains('igmp_querier_version')) {
-      db.execute(
-        'ALTER TABLE shared_devices ADD COLUMN igmp_querier_version TEXT;',
-      );
-    }
-  }
-
   /// Retrieves a device by its MAC address.
   /// Returns `null` if the MAC is not present in the database.
   SharedDevice? getDeviceByMac(String mac) {
@@ -269,16 +373,24 @@ class SharedDeviceDatabase {
     final params = <dynamic>[];
 
     if (query != null && query.trim().isNotEmpty) {
-      final cleanQuery = '%${query.trim().toLowerCase()}%';
+      final cleanQuery = '%${_escapeLike(query.trim().toLowerCase())}%';
       conditions.add(
-        '(LOWER(name) LIKE ? OR LOWER(mac_address) LIKE ? OR LOWER(vendor) LIKE ? OR LOWER(notes) LIKE ?)',
+        "(LOWER(name) LIKE ? ESCAPE '\\' "
+        "OR LOWER(mac_address) LIKE ? ESCAPE '\\' "
+        "OR LOWER(vendor) LIKE ? ESCAPE '\\' "
+        "OR LOWER(notes) LIKE ? ESCAPE '\\')",
       );
       params.addAll([cleanQuery, cleanQuery, cleanQuery, cleanQuery]);
     }
 
-    if (deviceType != null && deviceType.trim().isNotEmpty && deviceType != 'all') {
+    final normalizedType = _normalizeDeviceType(deviceType);
+    if (normalizedType != null && normalizedType != 'all') {
       conditions.add('device_type = ?');
-      params.add(deviceType.trim().toLowerCase());
+      params.add(normalizedType);
+    }
+
+    if (hideDefaultNamed) {
+      conditions.add('has_custom_name = 1');
     }
 
     if (onlyIgmpQueriers) {
@@ -304,26 +416,37 @@ class SharedDeviceDatabase {
       params,
     );
 
-    final devices = rows.map(_rowToDevice);
-    if (hideDefaultNamed) {
-      return devices.where((d) => d.hasCustomName).toList();
-    }
-    return devices.toList();
+    return rows.map(_rowToDevice).toList();
   }
 
   /// Inserts or updates a device record.
+  ///
+  /// Devices with an invalid MAC address are silently ignored (matching
+  /// [markIgmpQuerier]).
   void upsertDevice(SharedDevice device) {
     final db = _db;
     if (db == null) return;
 
+    if (_upsertDeviceNoNotify(db, device)) {
+      notifyChanged();
+    }
+  }
+
+  bool _upsertDeviceNoNotify(Database db, SharedDevice device) {
     final normalizedMac = SharedDevice.normalizeMac(device.macAddress);
-    final now = DateTime.now().toIso8601String();
+    if (!SharedDevice.isValidMac(normalizedMac)) return false;
+
+    final cleanName = device.name.trim();
+    final now = DateTime.now().toUtc().toIso8601String();
+    final hasCustomName = SharedDevice.isCustomName(cleanName, normalizedMac)
+        ? 1
+        : 0;
 
     db.execute('''
       INSERT INTO shared_devices (
         mac_address, name, vendor, device_type, notes, source_app, created_at, updated_at,
-        is_igmp_querier, last_querier_seen, igmp_querier_version
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        is_igmp_querier, last_querier_seen, igmp_querier_version, has_custom_name
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(mac_address) DO UPDATE SET
         name = excluded.name,
         vendor = COALESCE(excluded.vendor, shared_devices.vendor),
@@ -336,22 +459,24 @@ class SharedDeviceDatabase {
           ELSE shared_devices.is_igmp_querier
         END,
         last_querier_seen = COALESCE(excluded.last_querier_seen, shared_devices.last_querier_seen),
-        igmp_querier_version = COALESCE(excluded.igmp_querier_version, shared_devices.igmp_querier_version)
+        igmp_querier_version = COALESCE(excluded.igmp_querier_version, shared_devices.igmp_querier_version),
+        has_custom_name = excluded.has_custom_name
     ''', [
       normalizedMac,
-      device.name.trim(),
+      cleanName,
       device.vendor?.trim(),
-      device.deviceType?.trim(),
+      _normalizeDeviceType(device.deviceType),
       device.notes?.trim(),
       device.sourceApp.trim(),
-      device.createdAt.toIso8601String(),
+      device.createdAt.toUtc().toIso8601String(),
       now,
       device.isIgmpQuerier ? 1 : 0,
-      device.lastQuerierSeen?.toIso8601String(),
+      device.lastQuerierSeen?.toUtc().toIso8601String(),
       device.igmpQuerierVersion?.trim(),
+      hasCustomName,
     ]);
 
-    notifyChanged();
+    return true;
   }
 
   /// Updates only the friendly name of a device identified by its MAC address.
@@ -361,13 +486,17 @@ class SharedDeviceDatabase {
     if (db == null) return;
 
     final normalizedMac = SharedDevice.normalizeMac(mac);
-    final now = DateTime.now().toIso8601String();
+    final cleanName = newName.trim();
+    final now = DateTime.now().toUtc().toIso8601String();
+    final hasCustomName = SharedDevice.isCustomName(cleanName, normalizedMac)
+        ? 1
+        : 0;
 
     db.execute('''
       UPDATE shared_devices 
-      SET name = ?, updated_at = ?
+      SET name = ?, has_custom_name = ?, updated_at = ?
       WHERE mac_address = ?
-    ''', [newName.trim(), now, normalizedMac]);
+    ''', [cleanName, hasCustomName, now, normalizedMac]);
 
     notifyChanged();
   }
@@ -401,18 +530,21 @@ class SharedDeviceDatabase {
     if (db == null) return;
 
     final normalizedMac = SharedDevice.normalizeMac(mac);
-    final now = DateTime.now().toIso8601String();
+    final now = DateTime.now().toUtc().toIso8601String();
 
     final updates = <String>['updated_at = ?'];
     final params = <dynamic>[now];
 
     if (name != null) {
+      final cleanName = name.trim();
       updates.add('name = ?');
-      params.add(name.trim());
+      params.add(cleanName);
+      updates.add('has_custom_name = ?');
+      params.add(SharedDevice.isCustomName(cleanName, normalizedMac) ? 1 : 0);
     }
     if (deviceType != null) {
       updates.add('device_type = ?');
-      params.add(deviceType.trim().toLowerCase());
+      params.add(_normalizeDeviceType(deviceType));
     }
     if (vendor != null) {
       updates.add('vendor = ?');
@@ -428,7 +560,7 @@ class SharedDeviceDatabase {
     }
     if (lastQuerierSeen != null) {
       updates.add('last_querier_seen = ?');
-      params.add(lastQuerierSeen.toIso8601String());
+      params.add(lastQuerierSeen.toUtc().toIso8601String());
     }
     if (igmpQuerierVersion != null) {
       updates.add('igmp_querier_version = ?');
@@ -466,13 +598,14 @@ class SharedDeviceDatabase {
     final normalizedMac = SharedDevice.normalizeMac(mac);
     if (!SharedDevice.isValidMac(normalizedMac)) return;
 
-    final seen = seenAt ?? DateTime.now();
+    final seen = (seenAt ?? DateTime.now()).toUtc();
     final seenIso = seen.toIso8601String();
-    final nowIso = DateTime.now().toIso8601String();
-    final cleanVersion = igmpVersion?.trim();
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final rawVersion = igmpVersion?.trim();
+    final cleanVersion =
+        (rawVersion != null && rawVersion.isNotEmpty) ? rawVersion : null;
 
-    db.execute('BEGIN TRANSACTION;');
-    try {
+    runImmediateWriteTransaction(db, () {
       if (exclusive) {
         db.execute(
           'UPDATE shared_devices SET is_igmp_querier = 0, updated_at = ? WHERE mac_address != ? AND is_igmp_querier = 1',
@@ -491,17 +624,23 @@ class SharedDeviceDatabase {
           WHERE mac_address = ?
         ''', [seenIso, cleanVersion, nowIso, normalizedMac]);
       } else {
+        final trimmedVendor = vendor?.trim();
         final resolvedVendor =
-            vendor?.trim() ?? OuiLookup.lookupVendorOrNull(normalizedMac);
+            (trimmedVendor != null && trimmedVendor.isNotEmpty)
+                ? trimmedVendor
+                : OuiLookup.lookupVendorOrNull(normalizedMac);
         final resolvedName = (name != null && name.trim().isNotEmpty)
             ? name.trim()
             : 'IGMP Querier ($normalizedMac)';
+        final hasCustomName =
+            SharedDevice.isCustomName(resolvedName, normalizedMac) ? 1 : 0;
 
         db.execute('''
           INSERT INTO shared_devices (
             mac_address, name, vendor, device_type, notes, source_app,
-            created_at, updated_at, is_igmp_querier, last_querier_seen, igmp_querier_version
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            created_at, updated_at, is_igmp_querier, last_querier_seen,
+            igmp_querier_version, has_custom_name
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
         ''', [
           normalizedMac,
           resolvedName,
@@ -513,14 +652,10 @@ class SharedDeviceDatabase {
           nowIso,
           seenIso,
           cleanVersion,
+          hasCustomName,
         ]);
       }
-
-      db.execute('COMMIT;');
-    } catch (e) {
-      db.execute('ROLLBACK;');
-      rethrow;
-    }
+    });
 
     notifyChanged();
   }
@@ -531,7 +666,7 @@ class SharedDeviceDatabase {
     if (db == null) return;
 
     final normalizedMac = SharedDevice.normalizeMac(mac);
-    final nowIso = DateTime.now().toIso8601String();
+    final nowIso = DateTime.now().toUtc().toIso8601String();
 
     if (clearLastSeen) {
       db.execute('''
@@ -557,7 +692,7 @@ class SharedDeviceDatabase {
   /// Retrieves devices flagged as IGMP Queriers, ordered by most recently seen.
   ///
   /// When [activeWithin] is supplied, filters to queriers whose
-  /// `lastQuerierSeen` timestamp falls within that window from `DateTime.now()`.
+  /// `lastQuerierSeen` timestamp falls within that window from UTC now.
   List<SharedDevice> getIgmpQueriers({Duration? activeWithin}) {
     final db = _db;
     if (db == null) return [];
@@ -570,12 +705,12 @@ class SharedDeviceDatabase {
 
     final queriers = rows.map(_rowToDevice);
     if (activeWithin != null) {
-      final now = DateTime.now();
+      final nowUtc = DateTime.now().toUtc();
       return queriers
           .where(
             (d) =>
                 d.lastQuerierSeen != null &&
-                now.difference(d.lastQuerierSeen!) <= activeWithin,
+                nowUtc.difference(d.lastQuerierSeen!.toUtc()) <= activeWithin,
           )
           .toList();
     }
@@ -613,7 +748,7 @@ class SharedDeviceDatabase {
     final db = _db;
     if (db == null) return;
 
-    final now = DateTime.now().toIso8601String();
+    final now = DateTime.now().toUtc().toIso8601String();
     db.execute('''
       INSERT INTO custom_device_categories (
         id, label, icon_name, color_hex, created_at, updated_at
@@ -628,7 +763,7 @@ class SharedDeviceDatabase {
       category.label.trim(),
       category.iconName.trim(),
       category.colorHex?.trim(),
-      category.createdAt.toIso8601String(),
+      category.createdAt.toUtc().toIso8601String(),
       now,
     ]);
 
@@ -642,10 +777,9 @@ class SharedDeviceDatabase {
     if (db == null) return;
 
     final cleanId = id.trim().toLowerCase();
-    final now = DateTime.now().toIso8601String();
+    final now = DateTime.now().toUtc().toIso8601String();
 
-    db.execute('BEGIN TRANSACTION;');
-    try {
+    runImmediateWriteTransaction(db, () {
       db.execute(
         'DELETE FROM custom_device_categories WHERE id = ?',
         [cleanId],
@@ -654,11 +788,7 @@ class SharedDeviceDatabase {
         'UPDATE shared_devices SET device_type = ?, updated_at = ? WHERE LOWER(device_type) = ?',
         ['other', now, cleanId],
       );
-      db.execute('COMMIT;');
-    } catch (e) {
-      db.execute('ROLLBACK;');
-      rethrow;
-    }
+    });
 
     notifyChanged();
   }
@@ -677,27 +807,31 @@ class SharedDeviceDatabase {
     return (result.first['count'] as int?) ?? 0;
   }
 
-  /// Imports a batch of devices inside a single transaction.
+  /// Imports a batch of devices inside a single `BEGIN IMMEDIATE` transaction
+  /// and emits at most one change notification after commit.
+  ///
+  /// Devices with invalid MAC addresses are skipped.
   void importBatch(List<SharedDevice> devices) {
     final db = _db;
     if (db == null || devices.isEmpty) return;
 
-    db.execute('BEGIN TRANSACTION;');
-    try {
+    var wroteAny = false;
+    runImmediateWriteTransaction(db, () {
       for (final device in devices) {
-        upsertDevice(device);
+        if (_upsertDeviceNoNotify(db, device)) {
+          wroteAny = true;
+        }
       }
-      db.execute('COMMIT;');
-    } catch (e) {
-      db.execute('ROLLBACK;');
-      rethrow;
+    });
+
+    if (wroteAny) {
+      notifyChanged();
     }
   }
 
+  /// Schedules a coalesced in-process change notification on [onDatabaseChanged].
   void notifyChanged() {
-    if (!_changeController.isClosed) {
-      _changeController.add(null);
-    }
+    _notifier.notify();
   }
 
   SharedDevice _rowToDevice(Row row) {
@@ -711,11 +845,15 @@ class SharedDeviceDatabase {
       macAddress: row['mac_address'] as String,
       name: row['name'] as String,
       vendor: row['vendor'] as String?,
-      deviceType: row['device_type'] as String?,
+      deviceType: _normalizeDeviceType(row['device_type'] as String?),
       notes: row['notes'] as String?,
       sourceApp: row['source_app'] as String,
-      createdAt: DateTime.tryParse(row['created_at'] as String) ?? DateTime.now(),
-      updatedAt: DateTime.tryParse(row['updated_at'] as String) ?? DateTime.now(),
+      createdAt:
+          DateTime.tryParse(row['created_at'] as String) ??
+          DateTime.now().toUtc(),
+      updatedAt:
+          DateTime.tryParse(row['updated_at'] as String) ??
+          DateTime.now().toUtc(),
       isIgmpQuerier: parsedQuerier,
       lastQuerierSeen:
           rawLastQuerier != null ? DateTime.tryParse(rawLastQuerier) : null,
@@ -723,12 +861,19 @@ class SharedDeviceDatabase {
     );
   }
 
-  /// Closes the database connection.
+  /// Closes the database connection and releases timers/streams.
+  ///
+  /// If this is the cached [instance] singleton, resets it so a subsequent
+  /// access creates a fresh instance. Re-calling [init] on this instance also
+  /// recreates the change stream cleanly.
   void close() {
     _externalChangeTimer?.cancel();
     _externalChangeTimer = null;
     _db?.close();
     _db = null;
-    _changeController.close();
+    _notifier.close();
+    if (identical(_instance, this)) {
+      _instance = null;
+    }
   }
 }

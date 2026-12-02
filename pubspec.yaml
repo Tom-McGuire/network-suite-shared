@@ -1,6 +1,6 @@
 name: network_suite_shared
 description: "Shared models and cross-process SQLite database for the Network Suite."
-version: 1.0.0
+version: 1.1.0
 publish_to: 'none'
 
 environment:
@@ -11,11 +11,9 @@ dependencies:
   flutter:
     sdk: flutter
   sqlite3: ^3.7.1
-  sqlite3_flutter_libs: ^0.6.0+eol
   path_provider: ^2.1.6
   path: ^1.9.1
-
-  material_ui: any
+  material_ui: ^1.11.0
 dev_dependencies:
   flutter_test:
     sdk: flutter

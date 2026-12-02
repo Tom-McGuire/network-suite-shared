@@ -209,8 +209,8 @@ void main() {
       expect(updated2.notes, 'New notes');
 
       await Future<void>.delayed(Duration.zero);
-      sub.cancel();
-      expect(notificationCount, greaterThanOrEqualTo(2));
+      await sub.cancel();
+      expect(notificationCount, 1); // Coalesced synchronous burst
     });
 
     test('hideDefaultNamed filters out auto-generated or raw MAC placeholders', () {
@@ -359,8 +359,8 @@ void main() {
       expect(migratedDevice.deviceType, 'other');
 
       await Future<void>.delayed(Duration.zero);
-      sub.cancel();
-      expect(notificationCount, greaterThanOrEqualTo(4));
+      await sub.cancel();
+      expect(notificationCount, 1); // Coalesced synchronous burst
     });
   });
 
@@ -623,7 +623,8 @@ void main() {
       expect(q1.deviceType, DeviceCategory.switchDevice.key);
       expect(q1.vendor, 'Cisco Systems, Inc.');
       expect(q1.name, 'IGMP Querier (00:00:0C:11:22:33)');
-      expect(q1.lastQuerierSeen, t1);
+      expect(q1.lastQuerierSeen!.isUtc, isTrue);
+      expect(q1.lastQuerierSeen, t1.toUtc());
       expect(q1.igmpQuerierVersion, 'IGMPv2');
 
       // 3. Pre-register existing device with custom name/notes, then mark querier
@@ -650,7 +651,7 @@ void main() {
       expect(q2.name, 'Core Distribution Switch'); // Preserved
       expect(q2.notes, 'MDF Rack 1'); // Preserved
       expect(q2.isIgmpQuerier, isTrue);
-      expect(q2.lastQuerierSeen, t2);
+      expect(q2.lastQuerierSeen, t2.toUtc());
       expect(q2.igmpQuerierVersion, 'IGMPv3');
 
       // Exclusive cleared q1
@@ -667,12 +668,12 @@ void main() {
       final q2AfterUpsert = db.getDeviceByMac('AA:BB:CC:DD:EE:FF')!;
       expect(q2AfterUpsert.name, 'Core Distribution Switch Updated');
       expect(q2AfterUpsert.isIgmpQuerier, isTrue);
-      expect(q2AfterUpsert.lastQuerierSeen, t2);
+      expect(q2AfterUpsert.lastQuerierSeen, t2.toUtc());
       expect(q2AfterUpsert.igmpQuerierVersion, 'IGMPv3');
 
       await Future<void>.delayed(Duration.zero);
       await sub.cancel();
-      expect(notifications, greaterThanOrEqualTo(4));
+      expect(notifications, 1); // Coalesced synchronous burst
 
       db.close();
     });
@@ -732,7 +733,7 @@ void main() {
       db.clearIgmpQuerier('00:11:22:33:44:02', clearLastSeen: false);
       final clearedKeep = db.getDeviceByMac('00:11:22:33:44:02')!;
       expect(clearedKeep.isIgmpQuerier, isFalse);
-      expect(clearedKeep.lastQuerierSeen, recent);
+      expect(clearedKeep.lastQuerierSeen, recent.toUtc());
       expect(clearedKeep.igmpQuerierVersion, 'IGMPv3');
 
       // clearIgmpQuerier clearing lastQuerierSeen and version
@@ -743,6 +744,344 @@ void main() {
       expect(clearedAll.igmpQuerierVersion, isNull);
 
       expect(db.getIgmpQueriers().length, 1);
+
+      db.close();
+    });
+  });
+
+  group('Concurrency, Coalescing, Consistency & Regressions', () {
+    test('importBatch emits exactly one change notification regardless of batch size', () async {
+      final db = SharedDeviceDatabase();
+      await db.init(dbPath: ':memory:');
+
+      var notifications = 0;
+      final sub = db.onDatabaseChanged.listen((_) => notifications++);
+      final now = DateTime.now().toUtc();
+
+      final batch = List.generate(
+        200,
+        (i) => SharedDevice(
+          macAddress: 'AA:BB:CC:00:${(i ~/ 256).toRadixString(16).padLeft(2, '0')}:${(i % 256).toRadixString(16).padLeft(2, '0')}',
+          name: 'Batch Device $i',
+          deviceType: 'Switch',
+          sourceApp: 'csv-import',
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+
+      db.importBatch(batch);
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      await sub.cancel();
+
+      expect(db.getDeviceCount(), 200);
+      expect(notifications, 1);
+      db.close();
+    });
+
+    test('rapid async writes coalesce into leading and trailing notifications within throttle window', () async {
+      final db = SharedDeviceDatabase(
+        notifyThrottleDuration: const Duration(milliseconds: 60),
+      );
+      await db.init(dbPath: ':memory:');
+
+      var notifications = 0;
+      final sub = db.onDatabaseChanged.listen((_) => notifications++);
+      final now = DateTime.now().toUtc();
+
+      for (var i = 0; i < 10; i++) {
+        db.upsertDevice(SharedDevice(
+          macAddress: 'AA:00:00:00:00:${(i + 1).toRadixString(16).padLeft(2, '0')}',
+          name: 'Node $i',
+          sourceApp: 'test',
+          createdAt: now,
+          updatedAt: now,
+        ));
+        await Future<void>.delayed(const Duration(milliseconds: 2));
+      }
+
+      // Immediately after burst, only leading notification should have fired
+      expect(notifications, 1);
+
+      // After throttle window expires, trailing notification fires
+      await Future<void>.delayed(const Duration(milliseconds: 90));
+      expect(notifications, 2);
+
+      await sub.cancel();
+      db.close();
+    });
+
+    test('device_type is normalized to lowercase on upsert, importBatch, fromMap, and v2 migration', () {
+      final legacySqlite = sqlite3.openInMemory();
+      legacySqlite.execute('''
+        CREATE TABLE shared_devices (
+          mac_address TEXT PRIMARY KEY NOT NULL,
+          name TEXT NOT NULL,
+          vendor TEXT,
+          device_type TEXT,
+          notes TEXT,
+          source_app TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      ''');
+      final iso = DateTime.now().toUtc().toIso8601String();
+      legacySqlite.execute('''
+        INSERT INTO shared_devices (
+          mac_address, name, vendor, device_type, notes, source_app, created_at, updated_at
+        ) VALUES
+          ('00:11:22:33:44:01', 'Legacy Switch', 'Cisco', '  Switch  ', NULL, 'csv', ?, ?),
+          ('00:11:22:33:44:02', 'Device 00:11:22:33:44:02', NULL, 'ROUTER', NULL, 'arp', ?, ?);
+      ''', [iso, iso, iso, iso]);
+
+      final db = SharedDeviceDatabase(customDb: legacySqlite);
+
+      // Verify PRAGMA user_version upgraded to currentSchemaVersion
+      final uv = legacySqlite.select('PRAGMA user_version;').first.columnAt(0);
+      expect(uv, SharedDeviceDatabase.currentSchemaVersion);
+
+      // Migrated mixed-case rows are now queryable by lowercase key
+      final switches = db.getAllDevices(deviceType: 'switch');
+      expect(switches.map((d) => d.macAddress), ['00:11:22:33:44:01']);
+      expect(switches.first.deviceType, 'switch');
+
+      final routers = db.getAllDevices(deviceType: 'Router');
+      expect(routers.map((d) => d.macAddress), ['00:11:22:33:44:02']);
+
+      // Backfilled has_custom_name filters in SQL
+      final customNamed = db.getAllDevices(hideDefaultNamed: true);
+      expect(customNamed.map((d) => d.macAddress), ['00:11:22:33:44:01']);
+
+      // New upserts & fromMap normalize casing too
+      final now = DateTime.now().toUtc();
+      db.upsertDevice(SharedDevice(
+        macAddress: '00:11:22:33:44:03',
+        name: 'Stage Switch',
+        deviceType: '  Switch ',
+        sourceApp: 'launcher',
+        createdAt: now,
+        updatedAt: now,
+      ));
+      expect(db.getAllDevices(deviceType: 'switch').length, 2);
+
+      final fromMap = SharedDevice.fromMap({
+        'mac_address': '00:11:22:33:44:04',
+        'device_type': '  Camera ',
+      });
+      expect(fromMap.deviceType, 'camera');
+
+      db.close();
+    });
+
+    test('upsertDevice and importBatch silently reject invalid MAC addresses', () async {
+      final db = SharedDeviceDatabase();
+      await db.init(dbPath: ':memory:');
+
+      var notifications = 0;
+      final sub = db.onDatabaseChanged.listen((_) => notifications++);
+      final now = DateTime.now().toUtc();
+
+      db.upsertDevice(SharedDevice(
+        macAddress: 'not-a-mac',
+        name: 'Bad Device',
+        sourceApp: 'test',
+        createdAt: now,
+        updatedAt: now,
+      ));
+      db.upsertDevice(SharedDevice(
+        macAddress: '00:00:00:00:00:00',
+        name: 'Zero MAC',
+        sourceApp: 'test',
+        createdAt: now,
+        updatedAt: now,
+      ));
+
+      await Future<void>.delayed(Duration.zero);
+      expect(db.getDeviceCount(), 0);
+      expect(notifications, 0);
+
+      // importBatch skips invalid rows and inserts valid ones
+      db.importBatch([
+        SharedDevice(
+          macAddress: 'junk',
+          name: 'Invalid',
+          sourceApp: 'csv',
+          createdAt: now,
+          updatedAt: now,
+        ),
+        SharedDevice(
+          macAddress: 'AA:BB:CC:DD:EE:01',
+          name: 'Valid',
+          sourceApp: 'csv',
+          createdAt: now,
+          updatedAt: now,
+        ),
+      ]);
+      expect(db.getDeviceCount(), 1);
+      expect(db.getDeviceByMac('AA:BB:CC:DD:EE:01'), isNotNull);
+
+      await sub.cancel();
+      db.close();
+    });
+
+    test('LIKE search escapes % and _ wildcards literally', () async {
+      final db = SharedDeviceDatabase();
+      await db.init(dbPath: ':memory:');
+      final now = DateTime.now().toUtc();
+
+      db.importBatch([
+        SharedDevice(
+          macAddress: 'AA:BB:CC:00:00:01',
+          name: 'FOH_Switch_100%',
+          sourceApp: 'test',
+          createdAt: now,
+          updatedAt: now,
+        ),
+        SharedDevice(
+          macAddress: 'AA:BB:CC:00:00:02',
+          name: 'Plain Router',
+          sourceApp: 'test',
+          createdAt: now,
+          updatedAt: now,
+        ),
+      ]);
+
+      final underscoreMatches = db.getAllDevices(query: '_');
+      expect(underscoreMatches.map((d) => d.name), ['FOH_Switch_100%']);
+
+      final percentMatches = db.getAllDevices(query: '%');
+      expect(percentMatches.map((d) => d.name), ['FOH_Switch_100%']);
+
+      db.close();
+    });
+
+    test('markIgmpQuerier falls back to OUI lookup when vendor is empty or whitespace', () async {
+      final db = SharedDeviceDatabase();
+      await db.init(dbPath: ':memory:');
+
+      db.markIgmpQuerier(
+        '00:00:0C:11:22:33',
+        vendor: '   ',
+        igmpVersion: 'IGMPv2',
+      );
+      final q = db.getDeviceByMac('00:00:0C:11:22:33')!;
+      expect(q.vendor, 'Cisco Systems, Inc.');
+      expect(q.createdAt.isUtc, isTrue);
+      expect(q.updatedAt.isUtc, isTrue);
+      expect(q.lastQuerierSeen!.isUtc, isTrue);
+
+      db.close();
+    });
+
+    test('close resets singleton and allows re-init with live change stream', () async {
+      final first = SharedDeviceDatabase.instance;
+      await first.init(dbPath: ':memory:');
+      first.close();
+
+      // Singleton was reset on close
+      final second = SharedDeviceDatabase.instance;
+      expect(identical(first, second), isFalse);
+
+      // Re-init on a previously closed instance reopens onDatabaseChanged
+      await first.init(dbPath: ':memory:');
+      var fired = false;
+      final sub = first.onDatabaseChanged.listen((_) => fired = true);
+      final now = DateTime.now().toUtc();
+      first.upsertDevice(SharedDevice(
+        macAddress: 'AA:BB:CC:DD:EE:11',
+        name: 'Reopened Device',
+        sourceApp: 'test',
+        createdAt: now,
+        updatedAt: now,
+      ));
+      await Future<void>.delayed(Duration.zero);
+      await sub.cancel();
+      expect(fired, isTrue);
+
+      first.close();
+      second.close();
+    });
+
+    test('two connections migrate and write concurrently to one file-backed WAL database', () async {
+      final tempDir = Directory.systemTemp.createTempSync('ns_concurrent_');
+      final dbPath = p.join(tempDir.path, 'shared_devices.db');
+
+      try {
+        // Seed a legacy schema at user_version = 0
+        final raw = sqlite3.open(dbPath);
+        raw.execute('''
+          CREATE TABLE shared_devices (
+            mac_address TEXT PRIMARY KEY NOT NULL,
+            name TEXT NOT NULL,
+            vendor TEXT,
+            device_type TEXT,
+            notes TEXT,
+            source_app TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          );
+        ''');
+        raw.close();
+
+        final db1 = SharedDeviceDatabase();
+        final db2 = SharedDeviceDatabase();
+
+        // Both open & migrate the same file
+        await Future.wait([
+          db1.init(dbPath: dbPath),
+          db2.init(dbPath: dbPath),
+        ]);
+
+        final now = DateTime.now().toUtc();
+        // Interleave concurrent writes from both connections
+        for (var i = 0; i < 20; i++) {
+          db1.markIgmpQuerier(
+            '00:00:0C:00:00:${(i + 1).toRadixString(16).padLeft(2, '0')}',
+            exclusive: i.isEven,
+          );
+          db2.importBatch([
+            SharedDevice(
+              macAddress: 'AA:BB:CC:00:01:${(i + 1).toRadixString(16).padLeft(2, '0')}',
+              name: 'App2 Device $i',
+              deviceType: 'Switch',
+              sourceApp: 'app2',
+              createdAt: now,
+              updatedAt: now,
+            ),
+          ]);
+        }
+
+        expect(db1.getDeviceCount(), 40);
+        expect(db2.getDeviceCount(), 40);
+
+        db1.close();
+        db2.close();
+      } finally {
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      }
+    });
+
+    test('has_custom_name stays synchronized on updateDeviceName and updateDeviceDetails', () async {
+      final db = SharedDeviceDatabase();
+      await db.init(dbPath: ':memory:');
+      final now = DateTime.now().toUtc();
+
+      db.upsertDevice(SharedDevice(
+        macAddress: '11:22:33:44:55:66',
+        name: 'Device 11:22:33:44:55:66',
+        sourceApp: 'arp',
+        createdAt: now,
+        updatedAt: now,
+      ));
+      expect(db.getAllDevices(hideDefaultNamed: true), isEmpty);
+
+      db.updateDeviceName('11:22:33:44:55:66', 'FOH Console');
+      expect(db.getAllDevices(hideDefaultNamed: true).length, 1);
+
+      db.updateDeviceDetails('11:22:33:44:55:66', name: 'Unknown Device');
+      expect(db.getAllDevices(hideDefaultNamed: true), isEmpty);
 
       db.close();
     });

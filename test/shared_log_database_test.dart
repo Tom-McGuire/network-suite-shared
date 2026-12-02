@@ -185,7 +185,11 @@ void main() {
       expect(all[1].id, 2);
       expect(all[1].sourceMac, isNull);
 
+      // Two immediate inserts are coalesced/throttled: leading fires now,
+      // trailing fires after throttle window.
       await Future<void>.delayed(Duration.zero);
+      expect(notifications, 1);
+      await Future<void>.delayed(const Duration(milliseconds: 140));
       await sub.cancel();
       expect(notifications, 2);
     });
@@ -328,12 +332,56 @@ void main() {
       remaining = await db.getEventsAfterId(0);
       expect(remaining.map((e) => e.message), ['Fresh 2', 'Fresh 3']);
 
-      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(const Duration(milliseconds: 140));
       await sub.cancel();
       expect(prunedNotification, isTrue);
 
       // 3. Pruning when nothing to delete returns 0
       expect(await db.pruneOldEvents(maxAge: const Duration(days: 7), maxRows: 10), 0);
+    });
+
+    test('high-rate insertEvent bursts are throttled and dispose/re-init resets cleanly', () async {
+      final throttled = SharedLogDatabase(
+        notifyThrottleDuration: const Duration(milliseconds: 80),
+      );
+      await throttled.init(dbPath: ':memory:');
+
+      var count = 0;
+      final sub = throttled.onLogsChanged.listen((_) => count++);
+
+      for (var i = 0; i < 40; i++) {
+        await throttled.insertEvent(
+          SharedSyslogEvent(
+            receivedAtMs: 1000 + i,
+            sourceIp: '10.0.0.1',
+            message: 'Burst $i',
+            ingestedBy: 'syslog-server',
+          ),
+        );
+      }
+
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      await sub.cancel();
+      expect(count, lessThanOrEqualTo(2));
+      expect(count, greaterThanOrEqualTo(1));
+
+      // Dispose and re-init reopens the stream cleanly
+      throttled.dispose();
+      await throttled.init(dbPath: ':memory:');
+      var reopenedFired = false;
+      final sub2 = throttled.onLogsChanged.listen((_) => reopenedFired = true);
+      await throttled.insertEvent(
+        const SharedSyslogEvent(
+          receivedAtMs: 5000,
+          sourceIp: '10.0.0.1',
+          message: 'After reopen',
+          ingestedBy: 'syslog-server',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      await sub2.cancel();
+      expect(reopenedFired, isTrue);
+      throttled.dispose();
     });
   });
 

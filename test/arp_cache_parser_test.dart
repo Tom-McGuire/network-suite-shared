@@ -77,7 +77,7 @@ void main() {
       );
     });
 
-    test('isIgnoredBroadcastOrMulticast filters special addresses', () {
+    test('isIgnoredBroadcastOrMulticast filters special addresses and supports subnet prefixLength', () {
       expect(
         ArpCacheParser.isIgnoredBroadcastOrMulticast('10.0.0.1', 'FF:FF:FF:FF:FF:FF'),
         isTrue,
@@ -99,20 +99,92 @@ void main() {
         isTrue,
       );
       expect(
+        ArpCacheParser.isIgnoredBroadcastOrMulticast('255.255.255.255', '00:11:22:33:44:55'),
+        isTrue,
+      );
+      expect(
+        ArpCacheParser.isIgnoredBroadcastOrMulticast('0.0.0.0', '00:11:22:33:44:55'),
+        isTrue,
+      );
+      expect(
         ArpCacheParser.isIgnoredBroadcastOrMulticast('127.0.0.1', '00:11:22:33:44:55'),
         isTrue,
       );
+
+      // Without prefixLength, valid hosts ending in .0 or .255 on /16 or /23 networks are NOT dropped
       expect(
-        ArpCacheParser.isIgnoredBroadcastOrMulticast('10.0.0.255', '00:11:22:33:44:55'),
-        isTrue,
+        ArpCacheParser.isIgnoredBroadcastOrMulticast('169.254.3.0', '00:11:22:33:44:55'),
+        isFalse,
       );
       expect(
-        ArpCacheParser.isIgnoredBroadcastOrMulticast('10.0.0.0', '00:11:22:33:44:55'),
-        isTrue,
+        ArpCacheParser.isIgnoredBroadcastOrMulticast('10.0.1.255', '00:11:22:33:44:55'),
+        isFalse,
       );
       expect(
         ArpCacheParser.isIgnoredBroadcastOrMulticast('10.0.0.50', '00:11:22:33:44:55'),
         isFalse,
+      );
+
+      // With prefixLength: 24, .0 and .255 ARE filtered as subnet network/broadcast
+      expect(
+        ArpCacheParser.isIgnoredBroadcastOrMulticast(
+          '10.0.0.255',
+          '00:11:22:33:44:55',
+          prefixLength: 24,
+        ),
+        isTrue,
+      );
+      expect(
+        ArpCacheParser.isIgnoredBroadcastOrMulticast(
+          '10.0.0.0',
+          '00:11:22:33:44:55',
+          prefixLength: 24,
+        ),
+        isTrue,
+      );
+
+      // With prefixLength: 23, 10.0.0.255 and 10.0.1.0 are valid hosts; 10.0.0.0 and 10.0.1.255 are network/broadcast
+      expect(
+        ArpCacheParser.isIgnoredBroadcastOrMulticast(
+          '10.0.0.255',
+          '00:11:22:33:44:55',
+          prefixLength: 23,
+        ),
+        isFalse,
+      );
+      expect(
+        ArpCacheParser.isIgnoredBroadcastOrMulticast(
+          '10.0.1.0',
+          '00:11:22:33:44:55',
+          prefixLength: 23,
+        ),
+        isFalse,
+      );
+      expect(
+        ArpCacheParser.isIgnoredBroadcastOrMulticast(
+          '10.0.1.255',
+          '00:11:22:33:44:55',
+          prefixLength: 23,
+        ),
+        isTrue,
+      );
+
+      // With prefixLength: 16, Dante/AES67 169.254.3.0 is valid, 169.254.255.255 is broadcast
+      expect(
+        ArpCacheParser.isIgnoredBroadcastOrMulticast(
+          '169.254.3.0',
+          '00:11:22:33:44:55',
+          prefixLength: 16,
+        ),
+        isFalse,
+      );
+      expect(
+        ArpCacheParser.isIgnoredBroadcastOrMulticast(
+          '169.254.255.255',
+          '00:11:22:33:44:55',
+          prefixLength: 16,
+        ),
+        isTrue,
       );
     });
 

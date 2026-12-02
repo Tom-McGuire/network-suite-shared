@@ -2,6 +2,8 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import '../process/process_timeout_runner.dart';
+
 /// Process execution hook for testing [CaptureBinaryLocator] without spawning OS processes.
 typedef CaptureProcessRunner = Future<ProcessResult> Function(
   String executable,
@@ -137,12 +139,16 @@ class CaptureBinaryLocator {
     CapturePathExistsCheck? fileExists,
     CapturePathExistsCheck? dirExists,
     CaptureSymlinkResolver? resolveSymlink,
+    Duration processTimeout = defaultProcessTimeout,
     String? currentDirectory,
     Map<String, String>? environment,
     bool? isWindows,
     bool? isLinux,
     bool? isMacOS,
-  }) : _processRunner = processRunner ?? _defaultProcessRunner,
+  }) : _processRunner =
+           processRunner ??
+           ((exe, args) =>
+               runProcessWithTimeout(exe, args, timeout: processTimeout)),
        _fileExists = fileExists ?? _defaultFileExists,
        _dirExists = dirExists ?? _defaultDirExists,
        _resolveSymlink = resolveSymlink ?? _defaultResolveSymlink,
@@ -161,13 +167,6 @@ class CaptureBinaryLocator {
   final bool _isWindows;
   final bool _isLinux;
   final bool _isMacOS;
-
-  static Future<ProcessResult> _defaultProcessRunner(
-    String executable,
-    List<String> arguments,
-  ) {
-    return Process.run(executable, arguments);
-  }
 
   static bool _defaultFileExists(String path) => File(path).existsSync();
   static bool _defaultDirExists(String path) => Directory(path).existsSync();
@@ -640,20 +639,26 @@ class CaptureBinaryLocator {
     return null;
   }
 
+  static String _shellQuote(String path) {
+    final escaped = path.replaceAll("'", r"'\''");
+    return "'$escaped'";
+  }
+
   String _linuxRemediationCommand(CaptureTool tool, String targetPath) {
     if (tool == CaptureTool.tcpdump) {
-      return 'sudo setcap cap_net_raw,cap_net_admin=eip $targetPath';
+      return 'sudo setcap cap_net_raw,cap_net_admin=eip ${_shellQuote(targetPath)}';
     }
     return 'sudo dpkg-reconfigure wireshark-common && sudo usermod -aG wireshark \$USER';
   }
 
   List<String> _linuxRemediationSteps(CaptureTool tool, String targetPath) {
+    final quotedTarget = _shellQuote(targetPath);
     if (tool == CaptureTool.tcpdump) {
-      return ['sudo setcap cap_net_raw,cap_net_admin=eip $targetPath'];
+      return ['sudo setcap cap_net_raw,cap_net_admin=eip $quotedTarget'];
     }
     return [
       'sudo dpkg-reconfigure wireshark-common && sudo usermod -aG wireshark \$USER',
-      'Or grant direct capability: sudo setcap cap_net_raw,cap_net_admin=eip $targetPath',
+      'Or grant direct capability: sudo setcap cap_net_raw,cap_net_admin=eip $quotedTarget',
       'Log out and back in if group membership changed.',
     ];
   }
@@ -681,6 +686,7 @@ class CaptureBinaryLocator {
       );
     }
 
+    var npcapRunning = false;
     if (hasNpcap) {
       try {
         final scPath = '$sysRoot\\System32\\sc.exe';
@@ -700,14 +706,38 @@ class CaptureBinaryLocator {
           );
         }
         if (output.contains('RUNNING')) {
+          npcapRunning = true;
+        }
+      } catch (_) {}
+
+      final adminOnly = await _isNpcapAdminOnly(sysRoot);
+      if (adminOnly) {
+        final elevated = await _isWindowsElevated(sysRoot);
+        if (!elevated) {
           return CapturePermissionResult(
             tool: tool,
             binaryPath: resolvedPath,
-            state: CapturePermissionState.granted,
-            summary: 'Npcap driver is installed and running.',
+            state: CapturePermissionState.denied,
+            summary:
+                'Npcap is configured for Administrators only and this process is not elevated.',
+            details:
+                r'Registry HKLM\SYSTEM\CurrentControlSet\Services\npcap\Parameters\AdminOnly is set to 1.',
+            remediationSteps: const [
+              'Run this application as Administrator, or',
+              'Reinstall Npcap with "Restrict Npcap driver access to Administrators only" unchecked.',
+            ],
           );
         }
-      } catch (_) {}
+      }
+    }
+
+    if (npcapRunning) {
+      return CapturePermissionResult(
+        tool: tool,
+        binaryPath: resolvedPath,
+        state: CapturePermissionState.granted,
+        summary: 'Npcap driver is installed and running.',
+      );
     }
 
     return CapturePermissionResult(
@@ -718,6 +748,48 @@ class CaptureBinaryLocator {
           ? 'Npcap driver libraries detected.'
           : 'WinPcap driver libraries detected.',
     );
+  }
+
+  Future<bool> _isNpcapAdminOnly(String sysRoot) async {
+    try {
+      final regPath = '$sysRoot\\System32\\reg.exe';
+      final regBin = _fileExists(regPath) ? regPath : 'reg';
+      final res = await _processRunner(regBin, const [
+        'query',
+        r'HKLM\SYSTEM\CurrentControlSet\Services\npcap\Parameters',
+        '/v',
+        'AdminOnly',
+      ]);
+      if (res.exitCode != 0) return false;
+      return RegExp(
+        r'AdminOnly\s+REG_DWORD\s+0x0*1\b',
+        caseSensitive: false,
+      ).hasMatch(res.stdout.toString());
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> _isWindowsElevated(String sysRoot) async {
+    try {
+      final whoamiPath = '$sysRoot\\System32\\whoami.exe';
+      final whoamiBin = _fileExists(whoamiPath) ? whoamiPath : 'whoami';
+      final res = await _processRunner(whoamiBin, const ['/groups']);
+      if (res.exitCode == 0) {
+        final out = res.stdout.toString().toUpperCase();
+        // High Mandatory Level (S-1-16-12288) or System Mandatory Level (S-1-16-16384)
+        return out.contains('S-1-16-12288') || out.contains('S-1-16-16384');
+      }
+    } catch (_) {}
+
+    try {
+      final netPath = '$sysRoot\\System32\\net.exe';
+      final netBin = _fileExists(netPath) ? netPath : 'net';
+      final res = await _processRunner(netBin, const ['session']);
+      return res.exitCode == 0;
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<CapturePermissionResult> _checkMacPermissions(

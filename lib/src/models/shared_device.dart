@@ -95,13 +95,15 @@ class SharedDevice {
     );
   }
 
-  /// Whether this device has a custom user-assigned name,
-  /// rather than a generated default placeholder (e.g. "Device 00:1A:2B:3C:4D:5E",
-  /// raw MAC address, "Unknown Device", or empty string).
-  bool get hasCustomName {
+  /// Evaluates whether [name] is a custom user-assigned name rather than a
+  /// generated default placeholder (e.g. "Device 00:1A:2B:3C:4D:5E", raw MAC
+  /// address, "Unknown Device", or empty string).
+  static bool isCustomName(String name, String macAddress) {
     final clean = name.trim();
     if (clean.isEmpty) return false;
     if (clean.toLowerCase() == 'unknown device') return false;
+
+    final normalizedMac = normalizeMac(macAddress);
 
     // Matches "Device <MAC>" with colons, dashes, or plain hex
     final devicePrefixRegex =
@@ -109,18 +111,23 @@ class SharedDevice {
     final match = devicePrefixRegex.firstMatch(clean);
     if (match != null) {
       final embedded = match.group(1)!;
-      if (isValidMac(embedded) || normalizeMac(embedded) == macAddress) {
+      if (isValidMac(embedded) || normalizeMac(embedded) == normalizedMac) {
         return false;
       }
     }
 
     // Matches if the name is just a raw MAC address itself
-    if (isValidMac(clean) || normalizeMac(clean) == macAddress) {
+    if (isValidMac(clean) || normalizeMac(clean) == normalizedMac) {
       return false;
     }
 
     return true;
   }
+
+  /// Whether this device has a custom user-assigned name,
+  /// rather than a generated default placeholder (e.g. "Device 00:1A:2B:3C:4D:5E",
+  /// raw MAC address, "Unknown Device", or empty string).
+  bool get hasCustomName => isCustomName(name, macAddress);
 
   SharedDevice copyWith({
     String? macAddress,
@@ -163,10 +170,10 @@ class SharedDevice {
       'device_type': deviceType,
       'notes': notes,
       'source_app': sourceApp,
-      'created_at': createdAt.toIso8601String(),
-      'updated_at': updatedAt.toIso8601String(),
+      'created_at': createdAt.toUtc().toIso8601String(),
+      'updated_at': updatedAt.toUtc().toIso8601String(),
       'is_igmp_querier': isIgmpQuerier ? 1 : 0,
-      'last_querier_seen': lastQuerierSeen?.toIso8601String(),
+      'last_querier_seen': lastQuerierSeen?.toUtc().toIso8601String(),
       'igmp_querier_version': igmpQuerierVersion,
     };
   }
@@ -177,20 +184,26 @@ class SharedDevice {
         ? rawQuerier
         : (rawQuerier is num ? rawQuerier != 0 : false);
     final rawLastQuerier = map['last_querier_seen'] as String?;
+    final rawType = (map['device_type'] as String?)?.trim().toLowerCase();
+    final normalizedType = (rawType != null && rawType.isNotEmpty)
+        ? rawType
+        : null;
 
     return SharedDevice(
       macAddress: normalizeMac(map['mac_address'] as String? ?? ''),
       name: (map['name'] as String?)?.trim() ?? 'Unknown Device',
       vendor: map['vendor'] as String?,
-      deviceType: map['device_type'] as String?,
+      deviceType: normalizedType,
       notes: map['notes'] as String?,
       sourceApp: (map['source_app'] as String?) ?? 'system',
       createdAt: map['created_at'] != null
-          ? DateTime.tryParse(map['created_at'] as String) ?? DateTime.now()
-          : DateTime.now(),
+          ? DateTime.tryParse(map['created_at'] as String) ??
+              DateTime.now().toUtc()
+          : DateTime.now().toUtc(),
       updatedAt: map['updated_at'] != null
-          ? DateTime.tryParse(map['updated_at'] as String) ?? DateTime.now()
-          : DateTime.now(),
+          ? DateTime.tryParse(map['updated_at'] as String) ??
+              DateTime.now().toUtc()
+          : DateTime.now().toUtc(),
       isIgmpQuerier: parsedQuerier,
       lastQuerierSeen:
           rawLastQuerier != null ? DateTime.tryParse(rawLastQuerier) : null,

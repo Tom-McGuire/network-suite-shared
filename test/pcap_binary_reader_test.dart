@@ -332,11 +332,27 @@ void main() {
       expect(batch2.first.fileByteOffset, 24 + 16 + 4500 + 16);
     });
 
-    test('StreamingPcapParser recovers cleanly from invalid headers and oversized packets', () {
-      final parser = StreamingPcapParser(maxPacketSize: 128);
+    test('StreamingPcapParser reports desync on invalid headers and oversized packets and recovers via reset', () {
+      final desyncs = <({String reason, int offset})>[];
+      final parser = StreamingPcapParser(
+        maxPacketSize: 128,
+        onDesync: (reason, offset) => desyncs.add((reason: reason, offset: offset)),
+      );
       expect(parser.appendChunk([]), isEmpty);
+      expect(parser.isDesynced, isFalse);
+
+      // Invalid magic triggers desync
       expect(parser.appendChunk([0x00, 0x01, 0x02, 0x03]), isEmpty);
       expect(parser.detectedFormat, PcapFormat.unknown);
+      expect(parser.isDesynced, isTrue);
+      expect(parser.desyncCount, 1);
+      expect(parser.lastDesyncReason, contains('magic'));
+      expect(desyncs.length, 1);
+
+      // While desynced, trailing bytes are discarded until reset()
+      parser.reset();
+      expect(parser.isDesynced, isFalse);
+      expect(parser.desyncCount, 0);
 
       // Valid classic header followed by invalid inclLen > maxPacketSize
       final badPacket = Uint8List(24 + 16);
@@ -346,8 +362,25 @@ void main() {
       bd.setUint32(24 + 8, 999999, Endian.little); // exceeds 128
 
       expect(parser.appendChunk(badPacket), isEmpty);
+      expect(parser.isDesynced, isTrue);
+      expect(parser.lastDesyncReason, contains('999999'));
+      expect(desyncs.last.offset, 24);
 
-      // Invalid PCAPNG block length
+      // After reset, valid packets parse cleanly again
+      parser.reset();
+      final validFrame = Uint8List.fromList([0xAA, 0xBB, 0xCC, 0xDD]);
+      final validStream = _buildClassicPcap(
+        endian: Endian.little,
+        nano: false,
+        linkType: 1,
+        packets: [(tsSec: 10, tsFrac: 5, frame: validFrame, origLen: 4)],
+      );
+      final recovered = parser.appendChunk(validStream);
+      expect(parser.isDesynced, isFalse);
+      expect(recovered.length, 1);
+      expect(recovered.first.data, equals(validFrame));
+
+      // Invalid PCAPNG block length triggers desync
       final ngParser = StreamingPcapParser(maxPacketSize: 64);
       final badNg = Uint8List(16);
       final ngBd = ByteData.sublistView(badNg);
@@ -355,6 +388,92 @@ void main() {
       ngBd.setUint32(4, 4, Endian.little); // invalid < 12
       ngBd.setUint32(8, PcapBinaryReader.pcapNgByteOrder, Endian.big);
       expect(ngParser.appendChunk(badNg), isEmpty);
+      expect(ngParser.isDesynced, isTrue);
+      expect(ngParser.desyncCount, 1);
+    });
+
+    test('StreamingPcapParser allows inclLen == 0, derives cap from snaplen, and masks classic FCS linkType bits', () {
+      final zeroFrame = Uint8List(0);
+      final jumboFrame = Uint8List.fromList(List<int>.filled(300000, 0x42));
+
+      // Link type with upper 4 FCS flag bits set (0xF0000001 -> 1) and large snaplen
+      final bytes = _buildClassicPcap(
+        endian: Endian.little,
+        nano: false,
+        linkType: 0xF0000001,
+        snapLen: 524288,
+        packets: [
+          (tsSec: 1, tsFrac: 10, frame: zeroFrame, origLen: 0),
+          (tsSec: 2, tsFrac: 20, frame: jumboFrame, origLen: 300000),
+        ],
+      );
+
+      // parseBytes masks linkType
+      final batch = PcapBinaryReader.parseBytes(bytes);
+      expect(batch.length, 2);
+      expect(batch[0].linkType, 1);
+      expect(batch[0].capturedLength, 0);
+      expect(batch[0].data, isEmpty);
+      expect(batch[1].linkType, 1);
+      expect(batch[1].capturedLength, 300000);
+
+      // StreamingPcapParser uses snaplen (524288) automatically and accepts inclLen == 0 & 300KB TSO/GRO frame
+      final parser = StreamingPcapParser();
+      final streamed = parser.appendChunk(bytes);
+      expect(parser.isDesynced, isFalse);
+      expect(parser.maxPacketSize, 524288);
+      expect(streamed.length, 2);
+      expect(streamed[0].capturedLength, 0);
+      expect(streamed[0].linkType, 1);
+      expect(streamed[1].capturedLength, 300000);
+      expect(streamed[1].data, equals(jumboFrame));
+    });
+
+    test('PcapBinaryReader.readFile streams classic PCAP and PCAPNG files in small chunks', () async {
+      final dir = Directory.systemTemp.createTempSync('pcap_stream_file_');
+      try {
+        final f1 = Uint8List.fromList([0x01, 0x02, 0x03, 0x04, 0x05]);
+        final f2 = Uint8List.fromList([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+
+        final classicFile = File(p.join(dir.path, 'classic.pcap'));
+        classicFile.writeAsBytesSync(
+          _buildClassicPcap(
+            endian: Endian.little,
+            nano: false,
+            linkType: 0x30000001,
+            packets: [
+              (tsSec: 100, tsFrac: 1, frame: f1, origLen: 5),
+              (tsSec: 101, tsFrac: 2, frame: f2, origLen: 6),
+            ],
+          ),
+        );
+
+        final classicRead = await PcapBinaryReader.readFile(
+          classicFile,
+          chunkSize: 13,
+        ).toList();
+        final classicParsed = PcapBinaryReader.parseFile(classicFile);
+        expect(classicRead, equals(classicParsed));
+
+        final ngFile = File(p.join(dir.path, 'capture.pcapng'));
+        ngFile.writeAsBytesSync(
+          _buildPcapNg([
+            _buildShb(endian: Endian.little),
+            _buildIdb(linkType: 1, snapLen: 65535, endian: Endian.little),
+            _buildEpb(ifId: 0, tsHigh: 0, tsLow: 12345, frame: f1),
+            _buildEpb(ifId: 0, tsHigh: 0, tsLow: 67890, frame: f2),
+          ]),
+        );
+
+        final ngRead = await PcapBinaryReader.readFile(
+          ngFile,
+          chunkSize: 19,
+        ).toList();
+        final ngParsed = PcapBinaryReader.parseFile(ngFile);
+        expect(ngRead, equals(ngParsed));
+      } finally {
+        dir.deleteSync(recursive: true);
+      }
     });
 
     test('RawCapturedPacket equality and hashCode compare value and data', () {
@@ -398,6 +517,7 @@ Uint8List _buildClassicPcap({
   required Endian endian,
   required bool nano,
   required int linkType,
+  int snapLen = 65535,
   required List<({int tsSec, int tsFrac, Uint8List frame, int origLen})> packets,
 }) {
   final out = BytesBuilder();
@@ -413,7 +533,7 @@ Uint8List _buildClassicPcap({
   gBd.setUint32(0, magic, Endian.big);
   gBd.setUint16(4, 2, endian);
   gBd.setUint16(6, 4, endian);
-  gBd.setUint32(16, 65535, endian);
+  gBd.setUint32(16, snapLen, endian);
   gBd.setUint32(20, linkType, endian);
   out.add(hdr);
 

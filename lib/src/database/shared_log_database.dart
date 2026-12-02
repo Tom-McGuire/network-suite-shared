@@ -7,6 +7,7 @@ import 'package:sqlite3/sqlite3.dart';
 import '../models/shared_device.dart';
 import '../models/shared_syslog_event.dart';
 import 'shared_device_database.dart';
+import 'sqlite_helpers.dart';
 
 /// Manages the dedicated cross-process SQLite WAL-mode syslog database (`shared_logs.db`).
 ///
@@ -23,11 +24,15 @@ class SharedLogDatabase {
     milliseconds: 500,
   );
 
+  /// Default throttle window for coalescing rapid in-process change notifications.
+  static const Duration defaultNotifyThrottleDuration = Duration(
+    milliseconds: 100,
+  );
+
   Database? _db;
   String? _databasePath;
   final Duration _pollInterval;
-  final StreamController<void> _changeController =
-      StreamController<void>.broadcast();
+  final CoalescedChangeNotifier _notifier;
 
   Timer? _externalChangeTimer;
   int? _lastDataVersion;
@@ -36,7 +41,12 @@ class SharedLogDatabase {
     Database? customDb,
     String? customPath,
     Duration? pollInterval,
-  }) : _pollInterval = pollInterval ?? defaultExternalChangePollInterval {
+    Duration? notifyThrottleDuration,
+  }) : _pollInterval = pollInterval ?? defaultExternalChangePollInterval,
+       _notifier = CoalescedChangeNotifier(
+         throttleWindow:
+             notifyThrottleDuration ?? defaultNotifyThrottleDuration,
+       ) {
     if (customDb != null) {
       _db = customDb;
       _initSchema();
@@ -53,7 +63,10 @@ class SharedLogDatabase {
 
   /// Broadcast stream notifying listeners when log events are inserted or pruned
   /// (both in-process and from external OS processes via `PRAGMA data_version`).
-  Stream<void> get onLogsChanged => _changeController.stream;
+  ///
+  /// Notifications are coalesced per microtask and throttled to prevent UI
+  /// reload storms during syslog bursts.
+  Stream<void> get onLogsChanged => _notifier.stream;
 
   /// Resolves the canonical shared log database file path inside
   /// [SharedDeviceDatabase.getDefaultDirectoryPath].
@@ -70,6 +83,8 @@ class SharedLogDatabase {
   /// [customPath] or [getDefaultDatabasePath].
   Future<void> init({String? dbPath}) async {
     if (_db != null) return;
+
+    _notifier.reopenIfClosed();
 
     final targetPath = dbPath ?? _databasePath ?? getDefaultDatabasePath();
     _databasePath = targetPath;
@@ -120,34 +135,36 @@ class SharedLogDatabase {
     if (db == null) return;
 
     try {
-      db.execute('PRAGMA journal_mode = WAL;');
       db.execute('PRAGMA busy_timeout = 5000;');
+      db.execute('PRAGMA journal_mode = WAL;');
       db.execute('PRAGMA synchronous = NORMAL;');
     } catch (_) {
       // In-memory or restricted environments may safely ignore WAL pragma errors
     }
 
-    db.execute('''
-      CREATE TABLE IF NOT EXISTS syslog_events (
-        id                INTEGER PRIMARY KEY AUTOINCREMENT,
-        received_at_ms    INTEGER NOT NULL,
-        device_timestamp  TEXT,
-        source_ip         TEXT NOT NULL,
-        source_mac        TEXT,
-        hostname          TEXT,
-        app_name          TEXT,
-        facility          INTEGER NOT NULL DEFAULT 1,
-        severity          INTEGER NOT NULL DEFAULT 6,
-        parsed_port       TEXT,
-        message           TEXT NOT NULL,
-        raw_payload       TEXT,
-        ingested_by       TEXT NOT NULL
-      );
+    runImmediateWriteTransaction(db, () {
+      db.execute('''
+        CREATE TABLE IF NOT EXISTS syslog_events (
+          id                INTEGER PRIMARY KEY AUTOINCREMENT,
+          received_at_ms    INTEGER NOT NULL,
+          device_timestamp  TEXT,
+          source_ip         TEXT NOT NULL,
+          source_mac        TEXT,
+          hostname          TEXT,
+          app_name          TEXT,
+          facility          INTEGER NOT NULL DEFAULT 1,
+          severity          INTEGER NOT NULL DEFAULT 6,
+          parsed_port       TEXT,
+          message           TEXT NOT NULL,
+          raw_payload       TEXT,
+          ingested_by       TEXT NOT NULL
+        );
 
-      CREATE INDEX IF NOT EXISTS idx_syslog_received_ms ON syslog_events(received_at_ms);
-      CREATE INDEX IF NOT EXISTS idx_syslog_source_ip   ON syslog_events(source_ip, received_at_ms);
-      CREATE INDEX IF NOT EXISTS idx_syslog_severity    ON syslog_events(severity, received_at_ms);
-    ''');
+        CREATE INDEX IF NOT EXISTS idx_syslog_received_ms ON syslog_events(received_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_syslog_source_ip   ON syslog_events(source_ip, received_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_syslog_severity    ON syslog_events(severity, received_at_ms);
+      ''');
+    });
   }
 
   static const String _insertSql = '''
@@ -180,6 +197,11 @@ class SharedLogDatabase {
   }
 
   /// Inserts a single syslog event and returns its auto-assigned row `id`.
+  ///
+  /// **Low-volume API:** intended for occasional or ad-hoc single writes.
+  /// High-rate syslog receivers (e.g. UDP 514 listeners) should buffer incoming
+  /// messages and call [insertBatch] instead to minimize SQLite write
+  /// transactions and cross-process WAL churn.
   Future<int> insertEvent(SharedSyslogEvent event) async {
     final db = _db;
     if (db == null) {
@@ -193,7 +215,8 @@ class SharedLogDatabase {
   }
 
   /// Inserts a batch of syslog events inside a single `BEGIN IMMEDIATE ... COMMIT`
-  /// transaction for high-throughput multi-process writes.
+  /// transaction for high-throughput multi-process writes, emitting at most one
+  /// coalesced change notification after commit.
   Future<void> insertBatch(List<SharedSyslogEvent> events) async {
     if (events.isEmpty) return;
     final db = _db;
@@ -201,19 +224,16 @@ class SharedLogDatabase {
       throw StateError('SharedLogDatabase is not initialized.');
     }
 
-    db.execute('BEGIN IMMEDIATE;');
-    final stmt = db.prepare(_insertSql);
-    try {
-      for (final event in events) {
-        stmt.execute(_eventToInsertParams(event));
+    runImmediateWriteTransaction(db, () {
+      final stmt = db.prepare(_insertSql);
+      try {
+        for (final event in events) {
+          stmt.execute(_eventToInsertParams(event));
+        }
+      } finally {
+        stmt.close();
       }
-      db.execute('COMMIT;');
-    } catch (e) {
-      db.execute('ROLLBACK;');
-      rethrow;
-    } finally {
-      stmt.close();
-    }
+    });
 
     notifyChanged();
   }
@@ -336,10 +356,9 @@ class SharedLogDatabase {
     final db = _db;
     if (db == null) return 0;
 
-    var totalDeleted = 0;
+    final totalDeleted = runImmediateWriteTransaction(db, () {
+      var deleted = 0;
 
-    db.execute('BEGIN IMMEDIATE;');
-    try {
       if (maxAge > Duration.zero) {
         final cutoffMs =
             DateTime.now().toUtc().millisecondsSinceEpoch -
@@ -347,7 +366,7 @@ class SharedLogDatabase {
         db.execute('DELETE FROM syslog_events WHERE received_at_ms < ?;', [
           cutoffMs,
         ]);
-        totalDeleted += db.updatedRows;
+        deleted += db.updatedRows;
       }
 
       if (maxRows >= 0) {
@@ -365,15 +384,12 @@ class SharedLogDatabase {
               LIMIT ?
             );
           ''', [excess]);
-          totalDeleted += db.updatedRows;
+          deleted += db.updatedRows;
         }
       }
 
-      db.execute('COMMIT;');
-    } catch (e) {
-      db.execute('ROLLBACK;');
-      rethrow;
-    }
+      return deleted;
+    });
 
     if (totalDeleted > 0) {
       notifyChanged();
@@ -381,22 +397,24 @@ class SharedLogDatabase {
     return totalDeleted;
   }
 
-  /// Broadcasts an in-process change notification to [onLogsChanged] listeners.
+  /// Broadcasts a coalesced in-process change notification to [onLogsChanged] listeners.
   void notifyChanged() {
-    if (!_changeController.isClosed) {
-      _changeController.add(null);
-    }
+    _notifier.notify();
   }
 
   /// Stops the external change watcher, closes the database connection, and
   /// closes the [onLogsChanged] stream controller.
+  ///
+  /// If this is the cached [instance] singleton, resets it so a subsequent
+  /// access creates a fresh instance.
   void dispose() {
     _externalChangeTimer?.cancel();
     _externalChangeTimer = null;
     _db?.close();
     _db = null;
-    if (!_changeController.isClosed) {
-      _changeController.close();
+    _notifier.close();
+    if (identical(_instance, this)) {
+      _instance = null;
     }
   }
 
