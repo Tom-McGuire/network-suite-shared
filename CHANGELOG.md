@@ -1,3 +1,7 @@
+## 1.2.0
+
+* **Multi-range target parser:** Added `TargetRangeParser`, `TargetExpansionResult`, and `ParsedTargetSegment` (`lib/src/network/target_range_parser.dart`) to parse comma/`&`/semicolon/newline-delimited IPv4 target lists across CIDR (`/8`–`/32`), shorthand 3-octet CIDR (`10.101.100/23` -> `10.101.100.0/23`), short/full hyphen ranges, and single IPv4s, with `LinkedHashSet<int>` deduplication, configurable host cap (`defaultMaxHosts = 2048`, max `4096`), truncation reporting, and non-throwing invalid token tracking.
+
 ## 1.1.0
 
 * **Database concurrency & migrations:** Switched all SQLite write transactions to `BEGIN IMMEDIATE` with autocommit-guarded rollbacks via a shared helper, and moved `SharedDeviceDatabase` schema migrations to `PRAGMA user_version` inside an immediate transaction to prevent cross-process startup races.
