@@ -1,3 +1,9 @@
+## 1.3.0
+
+* **Shared fixture power database (`fixture_power.db`):** Added `SharedFixturePowerDatabase`, `VoltageBand` (`110-120V`, `230-240V`, `277V`), immutable steady-state & inrush telemetry models (`FixturePowerRecord`, `FixtureStateTelemetry`, `FixtureLoadState`, `FixtureInrushTelemetry`), and `.fixture.json` / `.fixturepack.json` (`schema_version: "1.2"`) interchange (`FixturePowerInterchange`).
+* **Cross-process concurrency & safety:** Reuses `SharedDeviceDatabase.getDefaultDirectoryPath()`, `runImmediateWriteTransaction` (`BEGIN IMMEDIATE`), `CoalescedChangeNotifier`, `PRAGMA data_version` polling (`onFixturesChanged`), `PRAGMA busy_timeout = 5000` before `WAL`, `PRAGMA foreign_keys = ON`, `PRAGMA user_version = 1`, and `ON CONFLICT(id) DO UPDATE` so child telemetry blocks are never cascade-wiped on metadata updates.
+* **Smart merge & cross-voltage guard:** Added `analyzeImport`, `importRecords`, `importJson`, `mergeStatesBlock`, and `mergeInrushBlock` with automatic same-band missing-block merging, conflict resolution (`overwriteWithIncoming`, `keepLocal`, `importAsVariant`), and cross-voltage-band merge blocking.
+
 ## 1.2.0
 
 * **Multi-range target parser:** Added `TargetRangeParser`, `TargetExpansionResult`, and `ParsedTargetSegment` (`lib/src/network/target_range_parser.dart`) to parse comma/`&`/semicolon/newline-delimited IPv4 target lists across CIDR (`/8`–`/32`), shorthand 3-octet CIDR (`10.101.100/23` -> `10.101.100.0/23`), short/full hyphen ranges, and single IPv4s, with `LinkedHashSet<int>` deduplication, configurable host cap (`defaultMaxHosts = 2048`, max `4096`), truncation reporting, and non-throwing invalid token tracking.

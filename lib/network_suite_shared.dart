@@ -14,3 +14,6 @@ export 'src/arp/arp_cache_parser.dart';
 export 'src/pcap/pcap_binary_reader.dart';
 export 'src/capture/capture_binary_locator.dart';
 export 'src/network/target_range_parser.dart';
+export 'src/power/fixture_power_models.dart';
+export 'src/power/fixture_power_interchange.dart';
+export 'src/power/shared_fixture_power_database.dart';
